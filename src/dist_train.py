@@ -28,7 +28,8 @@ def create_graph(node_features_file, adjacency_matrix_file, discharge_file):
     node_features = torch.tensor(node_features, dtype=torch.float32)
 
     discharge_data = np.load(discharge_file, allow_pickle=True)
-    discharge_labels = torch.tensor(discharge_data[:, 10], dtype=torch.float32).unsqueeze(1)  # 10th column
+    discharge_data = np.array(discharge_data[:, 10], dtype=np.float32) # 10th column holds discharge
+    discharge_labels = torch.tensor(discharge_data, dtype=torch.float32).unsqueeze(1) # Convert to tensor and match shape
 
     adjacency_data = np.load(adjacency_matrix_file)
     print(f"Adjacency matrix loaded with keys: {adjacency_data.files}")
@@ -164,6 +165,7 @@ if __name__ == "__main__":
     print("Starting distributed training script...")
     node_features_file = "../data/node_features.npy"
     adjacency_matrix_file = "../data/adjacency_matrix.npz"
+    discharge_file = "../data/target_discharge.npy"
     epochs = 20
     batch_size = 64
     learning_rate = 2e-3
@@ -174,4 +176,4 @@ if __name__ == "__main__":
     use_gpu = torch.cuda.is_available()
     # world_size = torch.cuda.device_count()
 
-    mp.spawn(train_stgcn, args=(world_size, use_gpu, node_features_file, adjacency_matrix_file, epochs, batch_size, learning_rate, input_steps, output_steps), nprocs=world_size, join=True)
+    mp.spawn(train_stgcn, args=(world_size, use_gpu, node_features_file, adjacency_matrix_file, discharge_file, epochs, batch_size, learning_rate, input_steps, output_steps), nprocs=world_size, join=True)
