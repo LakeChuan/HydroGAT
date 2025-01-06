@@ -21,11 +21,14 @@ def setup(rank, world_size, backend):
 def cleanup():
     dist.destroy_process_group()
 
-def create_graph(node_features_file, adjacency_matrix_file):
-    print("Loading node features and adjacency matrix...")
+def create_graph(node_features_file, adjacency_matrix_file, discharge_file):
+    print("Loading node features, adjacency matrix, and discharge data...")
     node_features = np.load(node_features_file)
     print(f"Node features loaded with shape: {node_features.shape}")
     node_features = torch.tensor(node_features, dtype=torch.float32)
+
+    discharge_data = np.load(discharge_file, allow_pickle=True)
+    discharge_labels = torch.tensor(discharge_data[:, 10], dtype=torch.float32).unsqueeze(1)  # 10th column
 
     adjacency_data = np.load(adjacency_matrix_file)
     print(f"Adjacency matrix loaded with keys: {adjacency_data.files}")
@@ -36,7 +39,7 @@ def create_graph(node_features_file, adjacency_matrix_file):
     g = dgl.add_self_loop(g)
     print(f"Graph created with {g.num_nodes()} nodes and {g.num_edges()} edges (including self-loops).")
 
-    return g, node_features
+    return g, node_features, discharge_labels
 
 class SlidingWindowDataset(torch.utils.data.Dataset):
     def __init__(self, node_features, input_steps, output_steps, fixed_target_node_index):
@@ -55,7 +58,7 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, idx):
         inputs = self.node_features[:, idx:idx + self.input_steps].permute(1, 0).unsqueeze(-1)  # [input_steps, num_nodes, 1]
-        labels = self.node_features[self.fixed_target_node_index, idx + self.input_steps:idx + self.input_steps + self.output_steps]  # [output_steps]
+        labels = self.node_features[self.fixed_target_node_index, idx + self.input_steps:idx + self.input_steps + self.output_steps]  # [output_steps] #TODO
         return inputs, labels
 
 def train_stgcn(rank, world_size, use_gpu, node_features_file, adjacency_matrix_file, epochs, batch_size, learning_rate, input_steps, output_steps):
@@ -155,8 +158,8 @@ def train_stgcn(rank, world_size, use_gpu, node_features_file, adjacency_matrix_
 
 if __name__ == "__main__":
     print("Starting distributed training script...")
-    node_features_file = "data/node_features.npy"
-    adjacency_matrix_file = "data/adjacency_matrix.npz"
+    node_features_file = "../data/node_features.npy"
+    adjacency_matrix_file = "../data/adjacency_matrix.npz"
     epochs = 20
     batch_size = 64
     learning_rate = 2e-3
