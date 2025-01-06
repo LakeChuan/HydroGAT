@@ -42,8 +42,9 @@ def create_graph(node_features_file, adjacency_matrix_file, discharge_file):
     return g, node_features, discharge_labels
 
 class SlidingWindowDataset(torch.utils.data.Dataset):
-    def __init__(self, node_features, input_steps, output_steps, fixed_target_node_index):
+    def __init__(self, node_features, discharge_labels, input_steps, output_steps, fixed_target_node_index):
         self.node_features = node_features
+        self.discharge_labels = discharge_labels
         self.input_steps = input_steps
         self.output_steps = output_steps
         self.num_nodes, self.total_timesteps = node_features.shape
@@ -57,8 +58,11 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
         return self.num_samples
 
     def __getitem__(self, idx):
+        # Input: sliding window of node features
         inputs = self.node_features[:, idx:idx + self.input_steps].permute(1, 0).unsqueeze(-1)  # [input_steps, num_nodes, 1]
-        labels = self.node_features[self.fixed_target_node_index, idx + self.input_steps:idx + self.input_steps + self.output_steps]  # [output_steps] #TODO
+
+        # Labels: discharge data for the fixed target node
+        labels = self.discharge_labels[self.fixed_target_node_index]  # Single discharge value for target node
         return inputs, labels
 
 def train_stgcn(rank, world_size, use_gpu, node_features_file, adjacency_matrix_file, epochs, batch_size, learning_rate, input_steps, output_steps):
