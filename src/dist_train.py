@@ -21,11 +21,15 @@ def setup(rank, world_size, backend):
 def cleanup():
     dist.destroy_process_group()
 
-def create_graph(node_features_file, adjacency_matrix_file):
-    print("Loading node features and adjacency matrix...")
+def create_graph(node_features_file, adjacency_matrix_file, discharge_file):
+    print("Loading node features, adjacency matrix, and discharge data...")
     node_features = np.load(node_features_file)
     print(f"Node features loaded with shape: {node_features.shape}")
     node_features = torch.tensor(node_features, dtype=torch.float32)
+
+    discharge_data = np.load(discharge_file, allow_pickle=True)
+    discharge_data = np.array(discharge_data[:, 10], dtype=np.float32) # 10th column holds discharge
+    discharge_labels = torch.tensor(discharge_data, dtype=torch.float32).unsqueeze(1) # Convert to tensor and match shape
 
     adjacency_data = np.load(adjacency_matrix_file)
     print(f"Adjacency matrix loaded with keys: {adjacency_data.files}")
@@ -36,11 +40,12 @@ def create_graph(node_features_file, adjacency_matrix_file):
     g = dgl.add_self_loop(g)
     print(f"Graph created with {g.num_nodes()} nodes and {g.num_edges()} edges (including self-loops).")
 
-    return g, node_features
+    return g, node_features, discharge_labels
 
 class SlidingWindowDataset(torch.utils.data.Dataset):
-    def __init__(self, node_features, input_steps, output_steps, fixed_target_node_index):
+    def __init__(self, node_features, discharge_labels, input_steps, output_steps, fixed_target_node_index):
         self.node_features = node_features
+        self.discharge_labels = discharge_labels
         self.input_steps = input_steps
         self.output_steps = output_steps
         self.num_nodes, self.total_timesteps = node_features.shape
@@ -54,18 +59,21 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
         return self.num_samples
 
     def __getitem__(self, idx):
+        # Input: sliding window of node features
         inputs = self.node_features[:, idx:idx + self.input_steps].permute(1, 0).unsqueeze(-1)  # [input_steps, num_nodes, 1]
-        labels = self.node_features[self.fixed_target_node_index, idx + self.input_steps:idx + self.input_steps + self.output_steps]  # [output_steps]
+
+        # Labels: discharge data for the fixed target node
+        labels = self.discharge_labels[self.fixed_target_node_index]  # Single discharge value for target node
         return inputs, labels
 
-def train_stgcn(rank, world_size, use_gpu, node_features_file, adjacency_matrix_file, epochs, batch_size, learning_rate, input_steps, output_steps):
+def train_stgcn(rank, world_size, use_gpu, node_features_file, adjacency_matrix_file, discharge_file, epochs, batch_size, learning_rate, input_steps, output_steps):
     backend = "nccl" if use_gpu else "gloo"
     print(f"Rank {rank}/{world_size} is setting up with backend {backend}...")
     setup(rank, world_size, backend)
 
     device = torch.device(f"cuda:{rank}" if use_gpu else "cpu")
     print(f"Rank {rank}: Creating graph and loading features...")
-    graph, node_features = create_graph(node_features_file, adjacency_matrix_file)
+    graph, node_features, discharge_labels = create_graph(node_features_file, adjacency_matrix_file, discharge_file)
 
     print(f"Rank {rank}: Randomly selecting a fixed target node...")
     num_nodes = graph.num_nodes()
@@ -73,7 +81,7 @@ def train_stgcn(rank, world_size, use_gpu, node_features_file, adjacency_matrix_
     print(f"Rank {rank}: Fixed target node index: {fixed_target_node_index}")
 
     print(f"Rank {rank}: Splitting dataset into train and test...")
-    dataset = SlidingWindowDataset(node_features, input_steps, output_steps, fixed_target_node_index)
+    dataset = SlidingWindowDataset(node_features, discharge_labels, input_steps, output_steps, fixed_target_node_index)
     train_size = len(dataset) - (24 * 365)  # 1 year of data
     train_dataset = torch.utils.data.Subset(dataset, range(0, train_size))
     test_dataset = torch.utils.data.Subset(dataset, range(train_size, len(dataset)))
@@ -155,8 +163,9 @@ def train_stgcn(rank, world_size, use_gpu, node_features_file, adjacency_matrix_
 
 if __name__ == "__main__":
     print("Starting distributed training script...")
-    node_features_file = "data/node_features.npy"
-    adjacency_matrix_file = "data/adjacency_matrix.npz"
+    node_features_file = "../data/node_features.npy"
+    adjacency_matrix_file = "../data/adjacency_matrix.npz"
+    discharge_file = "../data/target_discharge.npy"
     epochs = 20
     batch_size = 64
     learning_rate = 2e-3
@@ -167,4 +176,4 @@ if __name__ == "__main__":
     use_gpu = torch.cuda.is_available()
     # world_size = torch.cuda.device_count()
 
-    mp.spawn(train_stgcn, args=(world_size, use_gpu, node_features_file, adjacency_matrix_file, epochs, batch_size, learning_rate, input_steps, output_steps), nprocs=world_size, join=True)
+    mp.spawn(train_stgcn, args=(world_size, use_gpu, node_features_file, adjacency_matrix_file, discharge_file, epochs, batch_size, learning_rate, input_steps, output_steps), nprocs=world_size, join=True)
