@@ -11,6 +11,8 @@ from models.stgcnwave import STGCN_WAVE
 from torch.utils.data import DataLoader, DistributedSampler, Sampler, random_split
 import os
 import math
+from torch.utils.data import Subset
+import time
 
 def init_distributed():
     """Initialize the distributed environment and set the device accordingly."""
@@ -120,12 +122,16 @@ def compute_nse(predictions, targets):
     denominator = torch.sum((targets - torch.mean(targets)) ** 2)
     return 1 - (numerator / denominator)
 
+
+
 def train_stgcn(graph_file, epochs, batch_size, learning_rate, input_steps, output_steps, checkpoint_path, control_str):
     rank, world_size, device, local_rank = init_distributed()
+    
     if rank == 0:
         print("Loading graph...")
     graph = dgl.load_graphs(graph_file)[0][0].to(device)
     graph = dgl.add_self_loop(graph)
+    
     if rank == 0:
         print("Extracting node features and labels...")
     graph.ndata['features'] = graph.ndata['features'].to(device)
@@ -146,37 +152,54 @@ def train_stgcn(graph_file, epochs, batch_size, learning_rate, input_steps, outp
 
     # Check post-standardization
     print(f"After Standardization: Features Shape: {graph.ndata['features'].shape}, Labels Shape: {graph.ndata['labels'].shape}")
-    
+
+    # Start timing
+    start_time = time.time()
 
     dataset = SlidingWindowDataset(node_features, discharge_labels, input_steps, output_steps, target_node_indices)
-    train_size = int(0.8 * len(dataset))
-    test_size = len(dataset) - train_size
-    train_dataset, test_dataset = random_split(dataset, [train_size, test_size])
+    train_ratio = 0.7
+    val_ratio = 0.15
+    test_ratio = 0.15
+
+    train_end = int(len(dataset) * train_ratio)
+    val_end = train_end + int(len(dataset) * val_ratio)
+
+    train_indices = list(range(0, train_end))
+    val_indices = list(range(train_end, val_end))
+    test_indices = list(range(val_end, len(dataset)))
+
+    train_dataset = Subset(dataset, train_indices)
+    val_dataset = Subset(dataset, val_indices)
+    test_dataset = Subset(dataset, test_indices)
 
     train_sampler = SequentialDistributedSampler(train_dataset, num_replicas=world_size, rank=rank)
+    val_sampler = SequentialDistributedSampler(val_dataset, num_replicas=world_size, rank=rank)
     test_sampler = SequentialDistributedSampler(test_dataset, num_replicas=world_size, rank=rank)
 
     train_loader = DataLoader(train_dataset, batch_size=batch_size, sampler=train_sampler, num_workers=1, pin_memory=True)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, sampler=val_sampler, num_workers=1, pin_memory=True)
     test_loader = DataLoader(test_dataset, batch_size=batch_size, sampler=test_sampler, num_workers=1, pin_memory=True)
 
     if rank == 0:
         print(f"Initializing model on device {device}...")
-    
+
     hidden_channels = [1, 16, 32, 64, 32, 128]
 
     model = STGCN_WAVE(
         c=hidden_channels,
-        bw_size=input_steps,  # Number of past time steps (48)
-        fw_size=output_steps,  # Number of future time steps (12)
+        bw_size=input_steps,
+        fw_size=output_steps,
         device=device,
         control_str=control_str
     ).to(device)
 
-    # Fix DDP model setup
     model = DDP(model, device_ids=[local_rank] if torch.cuda.is_available() else None, find_unused_parameters=True)
 
     optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5, verbose=True)
     criterion = nn.MSELoss()
+
+    best_val_loss = float('inf')
 
     if rank == 0:
         print("Starting training loop...")
@@ -186,31 +209,87 @@ def train_stgcn(graph_file, epochs, batch_size, learning_rate, input_steps, outp
         model.train()
 
         for batch_inputs, batch_labels in train_loader:
-            # print shapes of batch_inputs and batch_labels
-            # print(f"Batch Inputs Shape: {batch_inputs.shape}, Batch Labels Shape: {batch_labels.shape}") # Outputs (1, 48, 1749, 1) and (1, 40, 12)
-            batch_inputs = batch_inputs.permute(0, 3, 1, 2)
-            # print(f"Batch Inputs Shape After Permute: {batch_inputs.shape}") # Outputs (1, 1, 48, 1749)
-            batch_inputs = batch_inputs.to(device, non_blocking=True)
+            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)
             batch_labels = batch_labels.to(device, non_blocking=True)
 
             optimizer.zero_grad()
             predictions = model(batch_inputs, graph)
-            # print(f"Predictions Shape: {predictions.shape}, Labels Shape: {batch_labels.shape}") # Outputs (1, 12, 40, 1) and (1, 40, 12)
-            predictions = predictions[:,:, :, target_node_indices].squeeze(1).permute(0, 2, 1)
-            # print(f"Predictions Shape of target nodes: {predictions.shape}, Labels Shape: {batch_labels.shape}") # Outputs (1, 12, 40, 1) and (1, 40, 12)
+            predictions = predictions[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
             loss = criterion(predictions, batch_labels)
             loss.backward()
             optimizer.step()
-        # print loss after each epoch
-        print(f"Rank {rank} Epoch {epoch+1}/{epochs} Loss: {loss.item()}")
-    # calculate NSE for training data
-    train_loss, train_nse = evaluate(model, graph, train_loader, target_node_indices, criterion, device)
-    test_loss, test_nse = evaluate(model, graph, test_loader, target_node_indices, criterion, device)
+
+        # Validate model
+        val_loss, val_nse = evaluate(model, graph, val_loader, target_node_indices, criterion, device)
+
+        # Save best model
+        if rank == 0 and val_loss < best_val_loss:
+            best_val_loss = val_loss
+            torch.save(model.module.state_dict(), checkpoint_path)
+            print(f"Rank {rank}: New Best Model Saved at Epoch {epoch+1} with Validation Loss: {val_loss:.4f} and NSE: {val_nse:.4f}")
+
+        scheduler.step(val_loss)
+        print(f"Rank {rank}: Epoch {epoch+1}/{epochs} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}")
+
+    # End timing
+    total_time = time.time() - start_time
+    total_time_minutes = total_time / 60
+
     if rank == 0:
-        print(f"Train Loss: {train_loss:.4f}, NSE: {train_nse:.4f}")
-        print(f"Test Loss: {test_loss:.4f}, NSE: {test_nse:.4f}")
+        # Final evaluation on test set
+        best_loss, best_nse = evaluate_best_model(graph, test_loader, target_node_indices, criterion, device, checkpoint_path, control_str, input_steps, output_steps, hidden_channels)
+
+        # Print final summary
+        print("\n========== Training Summary ==========")
+        print(f"Total Training Time: {total_time:.2f} seconds ({total_time_minutes:.2f} minutes)")
+        print(f"Final Validation Loss: {best_val_loss:.4f}")
+        print(f"Checkpoint saved at: {checkpoint_path}")
+        print(f"Best model Loss on Test Set: {best_loss:.4f} | NSE: {best_nse:.4f}")
+        print("======================================\n")
 
     dist.destroy_process_group()
+
+
+def evaluate_best_model(graph, test_loader, target_node_indices, criterion, device, checkpoint_path, control_str, input_steps, output_steps, hidden_channels):
+    """Load the best model and evaluate (rank 0 only, no all_reduce)."""
+    if dist.get_rank() != 0:
+        return  # Only rank 0 evaluates the best model
+
+    model = STGCN_WAVE(
+        c=hidden_channels,
+        bw_size=input_steps,
+        fw_size=output_steps,
+        device=device,
+        control_str=control_str
+    ).to(device)
+
+    print(f"Rank 0: Loading best model from {checkpoint_path}...")
+
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    new_state_dict = {k.replace("module.", ""): v for k, v in checkpoint.items()}  # Fix DDP prefix
+    model.load_state_dict(new_state_dict, strict=False)  # Allow missing keys
+    model.eval()
+
+    total_loss, total_nse = 0.0, 0.0
+    num_batches = 0
+
+    with torch.no_grad():
+        for batch_inputs, batch_labels in test_loader:
+            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)
+            batch_labels = batch_labels.to(device, non_blocking=True)
+
+            predictions = model(batch_inputs, graph)
+            predictions = predictions[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
+            loss = criterion(predictions, batch_labels)
+
+            total_loss += loss.item()
+            total_nse += compute_nse(predictions, batch_labels).item()
+            num_batches += 1
+
+    avg_loss = total_loss / num_batches if num_batches > 0 else 0.0
+    avg_nse = total_nse / num_batches if num_batches > 0 else 0.0
+
+    return avg_loss, avg_nse
 
 
 def evaluate(model, graph, test_loader, target_node_indices, criterion, device):
@@ -247,17 +326,19 @@ def evaluate(model, graph, test_loader, target_node_indices, criterion, device):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--job_id", type=int, help="Job ID for tracking")
-    parser.add_argument("--local-rank", type=int, default=0, help="Local rank passed by torchrun")
-    args = parser.parse_args()
+    # parser = argparse.ArgumentParser()
+    # parser.add_argument("--job_id", type=int, help="Job ID for tracking")
+    # parser.add_argument("--local-rank", type=int, default=0, help="Local rank passed by torchrun")
+    # args = parser.parse_args()
 
-    epochs = 25
+    epochs = 100
     batch_size = 64
     learning_rate = 0.001
     input_steps = 72
     output_steps = 24
-    checkpoint_path = f"checkpoints/distributed_gcn_epoch_{epochs}.pt"
     control_str = "TNTGT"
+
+    checkpoint_path = f"checkpoints/stgcnwave_epoch{epochs}_lr{learning_rate}_input{input_steps}_output{output_steps}_batch{batch_size}_control{control_str}.pth"
+    
 
     train_stgcn("data/graph.dgl", epochs, batch_size, learning_rate, input_steps, output_steps, checkpoint_path, control_str)
