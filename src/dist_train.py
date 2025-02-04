@@ -14,11 +14,25 @@ import math
 from torch.utils.data import Subset
 import time
 
-def init_distributed():
+def set_seed(seed):
+    """Set random seed for reproducibility."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    dgl.random.seed(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+def init_distributed(scheduler):
     """Initialize the distributed environment and set the device accordingly."""
-    rank = int(os.environ["PMI_RANK"])
+    if scheduler.lower() == "slurm":
+        rank = int(os.environ["SLURM_PROCID"])  # Global rank
+        local_rank = int(os.environ["SLURM_LOCALID"])  # Local rank on node
+    elif scheduler.lower() == "pbs":
+        rank = int(os.environ["PMI_RANK"])  # Global rank
+        local_rank = int(os.environ["PMI_LOCAL_RANK"])  # Local rank
+    else:
+        raise ValueError(f"Unsupported scheduler: {scheduler}")
     world_size = int(os.environ["WORLD_SIZE"])
-    local_rank = int(os.environ["PMI_LOCAL_RANK"])
 
     torch.cuda.set_device(local_rank)
     dist.init_process_group(backend="nccl", init_method="env://", world_size=world_size, rank=rank)
@@ -122,16 +136,10 @@ def compute_nse(predictions, targets):
     denominator = torch.sum((targets - torch.mean(targets)) ** 2)
     return 1 - (numerator / denominator)
 
-
-
-def train_stgcn(graph_file, epochs, batch_size, learning_rate, input_steps, output_steps, checkpoint_path, control_str):
-    rank, world_size, device, local_rank = init_distributed()
-    
-    if rank == 0:
-        print("Loading graph...")
+def initialize_dataloader(graph_file, params):
     graph = dgl.load_graphs(graph_file)[0][0].to(device)
     graph = dgl.add_self_loop(graph)
-    
+
     if rank == 0:
         print("Extracting node features and labels...")
     graph.ndata['features'] = graph.ndata['features'].to(device)
@@ -145,24 +153,22 @@ def train_stgcn(graph_file, epochs, batch_size, learning_rate, input_steps, outp
     target_node_indices = torch.where(valid_target_mask)[0].to(device)  # Indices of valid nodes
 
     num_target_nodes = len(target_node_indices)
-    print(f"Number of Valid Target Nodes: {num_target_nodes}")  # Should match expected count (40)
+    if rank == 0:
+        print(f"Number of Valid Target Nodes: {num_target_nodes}")
 
     # Standardize ONLY valid target nodes
     graph, combined_mean, combined_std = standardize_features_and_labels(graph, valid_target_mask)
 
-    # Check post-standardization
-    print(f"After Standardization: Features Shape: {graph.ndata['features'].shape}, Labels Shape: {graph.ndata['labels'].shape}")
+    if rank == 0:
+        print(f"After Standardization: Features Shape: {graph.ndata['features'].shape}, Labels Shape: {graph.ndata['labels'].shape}")
 
     # Start timing
     start_time = time.time()
 
-    dataset = SlidingWindowDataset(node_features, discharge_labels, input_steps, output_steps, target_node_indices)
-    train_ratio = 0.7
-    val_ratio = 0.15
-    test_ratio = 0.15
-
-    train_end = int(len(dataset) * train_ratio)
-    val_end = train_end + int(len(dataset) * val_ratio)
+    dataset = SlidingWindowDataset(node_features, discharge_labels, params["input_steps"], params["output_steps"], target_node_indices)
+    
+    train_end = int(len(dataset) * params["train_ratio"])
+    val_end = train_end + int(len(dataset) * params["val_ratio"])
 
     train_indices = list(range(0, train_end))
     val_indices = list(range(train_end, val_end))
@@ -176,35 +182,63 @@ def train_stgcn(graph_file, epochs, batch_size, learning_rate, input_steps, outp
     val_sampler = SequentialDistributedSampler(val_dataset, num_replicas=world_size, rank=rank)
     test_sampler = SequentialDistributedSampler(test_dataset, num_replicas=world_size, rank=rank)
 
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, sampler=train_sampler, num_workers=1, pin_memory=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, sampler=val_sampler, num_workers=1, pin_memory=True)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, sampler=test_sampler, num_workers=1, pin_memory=True)
+    train_loader = DataLoader(train_dataset, batch_size=params["batch_size"], sampler=train_sampler, num_workers=1, pin_memory=True)
+    val_loader = DataLoader(val_dataset, batch_size=params["batch_size"], sampler=val_sampler, num_workers=1, pin_memory=True)
+    test_loader = DataLoader(test_dataset, batch_size=params["batch_size"], sampler=test_sampler, num_workers=1, pin_memory=True)
+
+    return train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler
+
+def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_size, local_rank):
+    """Train the STGCN model using distributed training."""
+
+    if rank == 0:
+        print("\n##################\nHyperparameters:")
+        for key, value in params.items():
+            print(f"{key}: {value}")
+        print("##################\n")
+
+    if rank == 0:
+        print("Loading graph...")
+    
+    train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler = initialize_dataloader(graph_file, params) # graph is now standardized
 
     if rank == 0:
         print(f"Initializing model on device {device}...")
 
-    hidden_channels = [1, 16, 32, 64, 32, 128]
-
     model = STGCN_WAVE(
-        c=hidden_channels,
-        bw_size=input_steps,
-        fw_size=output_steps,
+        c=params["hidden_channels"],
+        bw_size=params["input_steps"],
+        fw_size=params["output_steps"],
         device=device,
-        control_str=control_str
+        control_str=params["control_str"]
     ).to(device)
 
     model = DDP(model, device_ids=[local_rank] if torch.cuda.is_available() else None, find_unused_parameters=True)
 
-    optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5, verbose=True)
-    criterion = nn.MSELoss()
+    if params["optimizer"].lower() == "adam":
+        optimizer = optim.Adam(model.parameters(), lr=params["learning_rate"], weight_decay=params["lr_weight_decay"])
+    elif params["optimizer"].lower() == "sgd":
+        optimizer = optim.SGD(model.parameters(), lr=params["learning_rate"], weight_decay=params["lr_weight_decay"])
+    elif params["optimizer"].lower() == "adamw":
+        optimizer = optim.AdamW(model.parameters(), lr=params["learning_rate"], weight_decay=params["lr_weight_decay"])
+    elif params["optimizer"].lower() == "rmsprop":
+        optimizer = optim.RMSprop(model.parameters(), lr=params["learning_rate"], alpha=params["rmsprop_step_size"], eps=params["rmsprop_gamma"])
+    else:
+        raise ValueError(f"Unsupported optimizer: {params['optimizer']}")
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=params["lr_scheduler_factor"], patience=params["lr_scheduler_patience"], verbose=True)
+    if params["criterion"].lower() == "mse":
+        criterion = nn.MSELoss()
+    elif params["criterion"].lower() == "mae":
+        criterion = nn.L1Loss()
+    else:
+        raise ValueError(f"Unsupported criterion: {params['criterion']}")
 
     best_val_loss = float('inf')
 
     if rank == 0:
         print("Starting training loop...")
 
-    for epoch in range(epochs):
+    for epoch in range(params["epochs"]):
         train_sampler.set_epoch(epoch)
         model.train()
 
@@ -229,39 +263,36 @@ def train_stgcn(graph_file, epochs, batch_size, learning_rate, input_steps, outp
             print(f"Rank {rank}: New Best Model Saved at Epoch {epoch+1} with Validation Loss: {val_loss:.4f} and NSE: {val_nse:.4f}")
 
         scheduler.step(val_loss)
-        print(f"Rank {rank}: Epoch {epoch+1}/{epochs} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}")
+        print(f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}")
 
     # End timing
     total_time = time.time() - start_time
     total_time_minutes = total_time / 60
 
-    if rank == 0:
-        # Final evaluation on test set
-        best_loss, best_nse = evaluate_best_model(graph, test_loader, target_node_indices, criterion, device, checkpoint_path, control_str, input_steps, output_steps, hidden_channels)
-
-        # Print final summary
-        print("\n========== Training Summary ==========")
-        print(f"Total Training Time: {total_time:.2f} seconds ({total_time_minutes:.2f} minutes)")
-        print(f"Final Validation Loss: {best_val_loss:.4f}")
-        print(f"Checkpoint saved at: {checkpoint_path}")
-        print(f"Best model Loss on Test Set: {best_loss:.4f} | NSE: {best_nse:.4f}")
-        print("======================================\n")
-
     dist.destroy_process_group()
+    return total_time, total_time_minutes, best_val_loss
 
 
-def evaluate_best_model(graph, test_loader, target_node_indices, criterion, device, checkpoint_path, control_str, input_steps, output_steps, hidden_channels):
+def evaluate_best_model(graph, checkpoint_path, params, device):
     """Load the best model and evaluate (rank 0 only, no all_reduce)."""
     if dist.get_rank() != 0:
         return  # Only rank 0 evaluates the best model
 
+    _, _, test_loader, graph, target_node_indices = initialize_dataloader(graph_file, params) # graph is now standardized
     model = STGCN_WAVE(
-        c=hidden_channels,
-        bw_size=input_steps,
-        fw_size=output_steps,
+        c=params["hidden_channels"],
+        bw_size=params["input_steps"],
+        fw_size=params["output_steps"],
         device=device,
-        control_str=control_str
+        control_str=params["control_str"]
     ).to(device)
+
+    if params["criterion"].lower() == "mse":
+        criterion = nn.MSELoss()
+    elif params["criterion"].lower() == "mae":
+        criterion = nn.L1Loss()
+    else:
+        raise ValueError(f"Unsupported criterion: {params['criterion']}")
 
     print(f"Rank 0: Loading best model from {checkpoint_path}...")
 
@@ -324,21 +355,66 @@ def evaluate(model, graph, test_loader, target_node_indices, criterion, device):
 
     return avg_loss, avg_nse
 
-
 if __name__ == "__main__":
-    # parser = argparse.ArgumentParser()
-    # parser.add_argument("--job_id", type=int, help="Job ID for tracking")
-    # parser.add_argument("--local-rank", type=int, default=0, help="Local rank passed by torchrun")
-    # args = parser.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scheduler", type=str, required=True, choices=["slurm", "pbs"])
+    parser.add_argument("--mode", type=str, required=True, choices=["train", "evaluate"])
+    parser.add_argument("--checkpoint", type=str, required=False, help="Path to checkpoint (required for evaluation)")
+    args = parser.parse_args()
 
-    epochs = 100
-    batch_size = 64
-    learning_rate = 0.001
-    input_steps = 72
-    output_steps = 24
-    control_str = "TNTGT"
+    # Define hyperparameters dictionary
+    params = {
+        "epochs": 50,
+        "batch_size": 32,
+        "learning_rate": 0.001,
+        "input_steps": 72,
+        "output_steps": 24,
+        "control_str": "TSTGT",
+        "optimizer": "rmsprop",
+        "lr_weight_decay": 1e-4,
+        "lr_scheduler_patience": 25,
+        "lr_scheduler_factor": 0.5,
+        "rmsprop_step_size": 0.5,
+        "rmsprop_gamma": 0.7,
+        "hidden_channels": [1, 16, 32, 64, 32, 128],
+        "train_ratio": 0.8,
+        "val_ratio": 0.1,
+        "test_ratio": 0.1,
+        "criterion": "mse"
+    }
+    rank, world_size, device, local_rank = init_distributed(args.scheduler)
+    graph_file = "data/graph.dgl"
 
-    checkpoint_path = f"checkpoints/stgcnwave_epoch{epochs}_lr{learning_rate}_input{input_steps}_output{output_steps}_batch{batch_size}_control{control_str}.pth"
+    # Set random seed for reproducibility
+    set_seed(42)
+    
+    if args.mode == "train":
+        checkpoint_path = f"checkpoints/stgcnwave_epoch{params['epochs']}_lr{params['learning_rate']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}.pth"
+        print(f"Training model")
+        total_time, total_time_minutes, best_val_loss = train_stgcn(graph_file, checkpoint_path, args, params, device=device, rank=rank, world_size=world_size, local_rank=local_rank)
+        print(f"Evaluating model at {checkpoint_path}")
+        best_loss, best_nse = evaluate_best_model(graph_file, checkpoint_path, params, device)
+        if rank == 0:
+            print(f"\n========== Training Summary ==========")
+            print(f"Total Training Time: {total_time:.2f} seconds ({total_time_minutes:.2f} minutes)")
+            print(f"Final Validation Loss: {best_val_loss:.4f}")
+            print(f"Checkpoint saved at: {checkpoint_path}")
+            print(f"\n========== Evaluation Summary ==========")
+            print(f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
+            print("======================================\n")
+    elif args.mode == "evaluate":
+        print(f"Evaluating model at {args.checkpoint}")
+        best_loss, best_nse = evaluate_best_model(graph_file, args.checkpoint, params, device)
+        if rank == 0:
+            print(f"\n========== Evaluation Summary ==========")
+            print(f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
+            print("======================================\n")
+
+    
     
 
-    train_stgcn("data/graph.dgl", epochs, batch_size, learning_rate, input_steps, output_steps, checkpoint_path, control_str)
+
+    
+
+
+    
