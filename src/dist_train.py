@@ -25,21 +25,33 @@ def set_seed(seed):
 def init_distributed(scheduler):
     """Initialize the distributed environment and set the device accordingly."""
     if scheduler.lower() == "slurm":
-        rank = int(os.environ["SLURM_PROCID"])  # Global rank
-        local_rank = int(os.environ["SLURM_LOCALID"])  # Local rank on node
+        rank = int(os.environ.get("SLURM_PROCID", 0))  # Global rank
+        local_rank = int(os.environ.get("SLURM_LOCALID", 0))  # Local rank on node
     elif scheduler.lower() == "pbs":
-        rank = int(os.environ["PMI_RANK"])  # Global rank
-        local_rank = int(os.environ["PMI_LOCAL_RANK"])  # Local rank
+        rank = int(os.environ.get("PMI_RANK", 0))  # Global rank
+        local_rank = int(os.environ.get("PMI_LOCAL_RANK", 0))  # Local rank
     else:
         raise ValueError(f"Unsupported scheduler: {scheduler}")
-    world_size = int(os.environ["WORLD_SIZE"])
 
-    torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="nccl", init_method="env://", world_size=world_size, rank=rank)
-    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
-    print(f"Rank {rank} initialized with world size {world_size} on device {device}.")
+    world_size = int(os.environ.get("WORLD_SIZE", 1))  # Default to single process
+
+    # Detect if CUDA is available
+    use_cuda = torch.cuda.is_available()
+
+    if use_cuda:
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = torch.device("cpu")  
+
+    # Initialize process group only if running distributed
+    if world_size > 1:
+        dist.init_process_group(backend="nccl" if use_cuda else "gloo", init_method="env://", world_size=world_size, rank=rank)
+
+    print(f"Rank {rank} initialized with world size {world_size} on device {device} (CUDA: {use_cuda}).")
 
     return rank, world_size, device, local_rank
+
 
 
 class SequentialDistributedSampler(Sampler):
@@ -87,29 +99,72 @@ class SequentialDistributedSampler(Sampler):
         return self.num_samples
 
 
-def standardize_features_and_labels(graph, valid_mask):
-    """Standardize node features and discharge labels using z-score normalization,
-       while keeping invalid labels (-1) unchanged."""
+def standardize_precipitation(graph):
+    """
+    Applies a log1p transformation followed by min–max scaling to the precipitation data.
+    Assumes graph.ndata['features'] contains precipitation for all nodes with shape (num_nodes, timesteps).
+    
+    Returns:
+        graph: The graph with standardized precipitation features.
+        min_val: Minimum value of the log-transformed precipitation.
+        max_val: Maximum value of the log-transformed precipitation.
+    """
+    # Extract precipitation data
+    precip = graph.ndata['features']  # shape: (num_nodes, timesteps)
+    
+    # Apply log1p transformation so that 0 remains 0
+    precip_log = torch.log1p(precip)
+    
+    # Compute min and max from the log-transformed data
+    min_val = precip_log.min()
+    max_val = precip_log.max()
+    
+    # Avoid division by zero in case all values are equal
+    range_val = max_val - min_val
+    if range_val == 0:
+        scaled_precip = precip_log
+    else:
+        scaled_precip = (precip_log - min_val) / range_val
+    
+    # Assign the scaled precipitation back to the graph
+    graph.ndata['features'] = scaled_precip
+    return graph, min_val, max_val
 
-    # Extract only valid node features & labels
-    valid_features = graph.ndata['features'][valid_mask]
-    valid_labels = graph.ndata['labels'][valid_mask]
 
-    # Combine valid features & labels for computing mean and std
-    combined_data = torch.cat((valid_features.flatten(), valid_labels.flatten()))
-
-    # Compute mean and std only on valid data
-    combined_mean = combined_data.mean()
-    combined_std = combined_data.std()
-
-    print(f"Standardizing Only Valid Nodes: Mean={combined_mean.item()}, Std={combined_std.item()}")
-
-    # Standardize only valid node features & labels
-    graph.ndata['features'][valid_mask] = (valid_features - combined_mean) / combined_std
-    graph.ndata['labels'][valid_mask] = (valid_labels - combined_mean) / combined_std
-
-    return graph, combined_mean, combined_std
-
+def standardize_discharge(graph, target_mask, missing_value=-9999):
+    """
+    Standardize discharge values (labels) for the target nodes, ignoring missing values.
+    
+    Parameters:
+        graph: A DGL graph with node labels in graph.ndata['labels'].
+        target_mask: A boolean mask indicating target nodes.
+        missing_value: The value representing missing data (default: -9999).
+        
+    Returns:
+        graph: The graph with standardized discharge labels for valid values.
+        mean_discharge: Mean of the valid discharge values.
+        std_discharge: Standard deviation of the valid discharge values.
+    """
+    discharge = graph.ndata['labels'][target_mask]
+    
+    # Create a mask for valid (non-missing) discharge values
+    valid_mask = discharge != missing_value
+    
+    # Compute mean and std only on valid discharge values
+    valid_discharge = discharge[valid_mask]
+    mean_discharge = valid_discharge.mean()
+    std_discharge = valid_discharge.std()
+    
+    # Standardize valid discharge values, leaving missing values unchanged.
+    standardized = torch.where(
+        valid_mask,
+        (discharge - mean_discharge) / std_discharge,
+        torch.tensor(missing_value, dtype=discharge.dtype, device=discharge.device)
+    )
+    
+    # Update the graph's labels for target nodes
+    graph.ndata['labels'][target_mask] = standardized
+    return graph, mean_discharge, std_discharge
 
 class SlidingWindowDataset(torch.utils.data.Dataset):
     def __init__(self, node_features, discharge_labels, input_steps, output_steps, target_node_indices):
@@ -136,28 +191,58 @@ def compute_nse(predictions, targets):
     denominator = torch.sum((targets - torch.mean(targets)) ** 2)
     return 1 - (numerator / denominator)
 
+def weighted_mse_loss(predictions, targets, alpha=10):
+    """
+    Computes MSE loss but assigns higher weight to discharge variations.
+    
+    Parameters:
+    - predictions: Model output (batch_size, output_steps, 40 target nodes)
+    - targets: Ground truth discharge values (batch_size, output_steps, 40 target nodes)
+    - alpha: Weight multiplier for significant discharge changes
+    
+    Returns:
+    - Weighted MSE loss
+    """
+    mse_loss = (predictions - targets) ** 2
+
+    # Compute absolute discharge change over time
+    discharge_change = torch.abs(targets[:, 1:] - targets[:, :-1])  # (batch_size, output_steps-1, 40)
+
+    # Compute weight: More weight to time steps where discharge changes significantly
+    weights = 1 + alpha * (discharge_change > 0.01).float()  # Threshold ensures focus on significant changes
+
+    # Apply weights (expand weights to match shape of loss tensor)
+    weighted_loss = mse_loss[:, 1:] * weights
+
+    return weighted_loss.mean()
+
 def initialize_dataloader(graph_file, params):
     graph = dgl.load_graphs(graph_file)[0][0].to(device)
     graph = dgl.add_self_loop(graph)
 
     if rank == 0:
         print("Extracting node features and labels...")
-    graph.ndata['features'] = graph.ndata['features'].to(device)
-    graph.ndata['labels'] = graph.ndata['labels'].to(device)
+    graph.ndata['features'] = graph.ndata['features']
+    graph.ndata['labels'] = graph.ndata['labels']
 
-    node_features = graph.ndata['features']
     discharge_labels = graph.ndata['labels']
-
     # Extract indices of valid target nodes BEFORE standardization
     valid_target_mask = (discharge_labels != -1).any(dim=1)  # Boolean mask
-    target_node_indices = torch.where(valid_target_mask)[0].to(device)  # Indices of valid nodes
+    target_node_indices = torch.where(valid_target_mask)[0]  # Indices of valid nodes
 
     num_target_nodes = len(target_node_indices)
     if rank == 0:
         print(f"Number of Valid Target Nodes: {num_target_nodes}")
 
-    # Standardize ONLY valid target nodes
-    graph, combined_mean, combined_std = standardize_features_and_labels(graph, valid_target_mask)
+    # Standardize precipitation for all nodes:
+    graph, precip_mean, precip_std = standardize_precipitation(graph)
+    
+
+    # Identify target nodes (where discharge is available)
+    target_mask = (graph.ndata['labels'] != -1)
+    graph, discharge_mean, discharge_std = standardize_discharge(graph, target_mask)
+    node_features = graph.ndata['features']
+    discharge_labels = graph.ndata['labels']
 
     if rank == 0:
         print(f"After Standardization: Features Shape: {graph.ndata['features'].shape}, Labels Shape: {graph.ndata['labels'].shape}")
@@ -231,7 +316,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     elif params["criterion"].lower() == "mae":
         criterion = nn.L1Loss()
     else:
-        raise ValueError(f"Unsupported criterion: {params['criterion']}")
+        pass
 
     best_val_loss = float('inf')
 
@@ -240,16 +325,21 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
 
     for epoch in range(params["epochs"]):
         train_sampler.set_epoch(epoch)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         model.train()
 
         for batch_inputs, batch_labels in train_loader:
-            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)
+            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True) # (batch_size, input_steps, num_nodes, num_features)
             batch_labels = batch_labels.to(device, non_blocking=True)
 
             optimizer.zero_grad()
             predictions = model(batch_inputs, graph)
             predictions = predictions[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
-            loss = criterion(predictions, batch_labels)
+            if params["criterion"].lower() == "weighted_mse":
+                loss = weighted_mse_loss(predictions, batch_labels)
+            else:
+                loss = criterion(predictions, batch_labels)
             loss.backward()
             optimizer.step()
 
@@ -311,7 +401,10 @@ def evaluate_best_model(graph, checkpoint_path, params, device):
 
             predictions = model(batch_inputs, graph)
             predictions = predictions[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
-            loss = criterion(predictions, batch_labels)
+            if params["criterion"].lower() == "weighted_mse":
+                loss = weighted_mse_loss(predictions, batch_labels)
+            else:
+                loss = criterion(predictions, batch_labels)
 
             total_loss += loss.item()
             total_nse += compute_nse(predictions, batch_labels).item()
@@ -338,7 +431,10 @@ def evaluate(model, graph, test_loader, target_node_indices, criterion, device):
 
             predictions = model(batch_inputs, graph)
             predictions = predictions[:,:, :, target_node_indices].squeeze(1).permute(0, 2, 1)
-            loss = criterion(predictions, batch_labels)
+            if params["criterion"].lower() == "weighted_mse":
+                loss = weighted_mse_loss(predictions, batch_labels)
+            else:
+                loss = criterion(predictions, batch_labels)
 
             total_loss += loss.item()
             total_nse += compute_nse(predictions, batch_labels).item()
@@ -364,11 +460,11 @@ if __name__ == "__main__":
 
     # Define hyperparameters dictionary
     params = {
-        "epochs": 50,
-        "batch_size": 32,
+        "epochs": 1,
+        "batch_size": 4,
         "learning_rate": 0.001,
-        "input_steps": 72,
-        "output_steps": 24,
+        "input_steps": 24,
+        "output_steps": 12,
         "control_str": "TSTGT",
         "optimizer": "rmsprop",
         "lr_weight_decay": 1e-4,
@@ -380,7 +476,7 @@ if __name__ == "__main__":
         "train_ratio": 0.8,
         "val_ratio": 0.1,
         "test_ratio": 0.1,
-        "criterion": "mse"
+        "criterion": "weighted_mse"
     }
     rank, world_size, device, local_rank = init_distributed(args.scheduler)
     graph_file = "data/graph.dgl"
