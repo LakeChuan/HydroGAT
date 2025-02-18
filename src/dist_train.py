@@ -13,6 +13,8 @@ import os
 import math
 from torch.utils.data import Subset
 import time
+from torch.utils.data import ConcatDataset
+import re
 
 def set_seed(seed):
     """Set random seed for reproducibility."""
@@ -216,50 +218,104 @@ def weighted_mse_loss(predictions, targets, alpha=10):
 
     return weighted_loss.mean()
 
+
+def compute_season_boundaries_from_filename(graph_file, total_timesteps):
+    """
+    Parse the graph file name and compute season boundaries.
+    Assumes the file name follows a pattern like:
+      "graph_{start_year}_{end_year}_months_{start_month}-{end_month}.dgl"
+    and that the time dimension is evenly divided among the seasons.
+    
+    Returns:
+        boundaries: a list of tuples (start_idx, end_idx) for each season.
+    """
+    basename = os.path.basename(graph_file)
+    # Example filename: "graph_2016_2018_months_5-9.dgl"
+    pattern = r"graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)\.dgl"
+    m = re.match(pattern, basename)
+    if not m:
+        raise ValueError("Graph file name does not match expected pattern.")
+    start_year, end_year, start_month, end_month = m.groups()
+    start_year = int(start_year)
+    end_year = int(end_year)
+    num_seasons = end_year - start_year + 1
+    season_length = total_timesteps // num_seasons
+
+    boundaries = []
+    for i in range(num_seasons):
+        start = i * season_length
+        # Make sure the final season takes all remaining timesteps
+        end = (i + 1) * season_length if i < num_seasons - 1 else total_timesteps
+        boundaries.append((start, end))
+    return boundaries
+
 def initialize_dataloader(graph_file, params):
-    graph = dgl.load_graphs(graph_file)[0][0].to(device)
+    # Load the graph
+    graphs = dgl.load_graphs(graph_file)[0]
+    graph = graphs[0].to(device)
     graph = dgl.add_self_loop(graph)
 
+    # (Assume node features and labels have been saved in the graph)
+    node_features = graph.ndata['features']  # shape: (num_nodes, timesteps)
+    discharge_labels = graph.ndata['labels']   # shape: (num_nodes, timesteps)
+
+    valid_target_mask = (discharge_labels != -1).any(dim=1)
+    target_node_indices = torch.where(valid_target_mask)[0]
     if rank == 0:
-        print("Extracting node features and labels...")
-    graph.ndata['features'] = graph.ndata['features']
-    graph.ndata['labels'] = graph.ndata['labels']
+        print(f"Number of Valid Target Nodes: {len(target_node_indices)}")
 
-    discharge_labels = graph.ndata['labels']
-    # Extract indices of valid target nodes BEFORE standardization
-    valid_target_mask = (discharge_labels != -1).any(dim=1)  # Boolean mask
-    target_node_indices = torch.where(valid_target_mask)[0]  # Indices of valid nodes
-
-    num_target_nodes = len(target_node_indices)
-    if rank == 0:
-        print(f"Number of Valid Target Nodes: {num_target_nodes}")
-
-    # Standardize precipitation for all nodes:
+    # Standardize the features and labels
     graph, precip_mean, precip_std = standardize_precipitation(graph)
-    
-
-    # Identify target nodes (where discharge is available)
     target_mask = (graph.ndata['labels'] != -1)
     graph, discharge_mean, discharge_std = standardize_discharge(graph, target_mask)
     node_features = graph.ndata['features']
     discharge_labels = graph.ndata['labels']
 
     if rank == 0:
-        print(f"After Standardization: Features Shape: {graph.ndata['features'].shape}, Labels Shape: {graph.ndata['labels'].shape}")
+        print(f"After Standardization: Features Shape: {node_features.shape}, Labels Shape: {discharge_labels.shape}")
 
-    dataset = SlidingWindowDataset(node_features, discharge_labels, params["input_steps"], params["output_steps"], target_node_indices)
-    
-    train_end = int(len(dataset) * params["train_ratio"])
-    val_end = train_end + int(len(dataset) * params["val_ratio"])
+    # --- Compute seasonal boundaries from the graph file name ---
+    total_timesteps = node_features.shape[1]
+    season_boundaries = compute_season_boundaries_from_filename(graph_file, total_timesteps)
+    print("Season boundaries computed:", season_boundaries)
+    # --------------------------------------------------------------
 
-    train_indices = list(range(0, train_end))
-    val_indices = list(range(train_end, val_end))
-    test_indices = list(range(val_end, len(dataset)))
+    # --- Create seasonal sliding window datasets using computed season boundaries ---
+    if season_boundaries is not None and len(season_boundaries) > 0:
+        seasonal_datasets = []
+        for (start, end) in season_boundaries:
+            season_features = node_features[:, start:end]
+            season_labels = discharge_labels[:, start:end]
+            season_dataset = SlidingWindowDataset(season_features, season_labels,
+                                                    params["input_steps"], params["output_steps"],
+                                                    target_node_indices)
+            seasonal_datasets.append(season_dataset)
+        
+        # Split the seasons based on user-specified counts.
+        # For example, require the user to input the number of seasons in each split.
+        train_count = params["train_seasons"]
+        val_count = params["val_seasons"]
+        test_count = params["test_seasons"]
+        total_seasons = len(seasonal_datasets)
+        if total_seasons < 3:
+            raise ValueError("There must be at least 3 seasons in the data.")
+        if total_seasons != (train_count + val_count + test_count):
+            raise ValueError(f"Total number of seasons ({total_seasons}) does not match the sum of splits ({train_count + val_count + test_count}).")
+        
+        # Assuming chronological order: oldest seasons for training, then validation, then test.
+        train_seasons = seasonal_datasets[:train_count]
+        val_seasons = seasonal_datasets[train_count:train_count + val_count]
+        test_seasons = seasonal_datasets[train_count + val_count:]
+        
+        train_dataset = ConcatDataset(train_seasons)
+        val_dataset = ConcatDataset(val_seasons)
+        test_dataset = ConcatDataset(test_seasons)
 
-    train_dataset = Subset(dataset, train_indices)
-    val_dataset = Subset(dataset, val_indices)
-    test_dataset = Subset(dataset, test_indices)
+        print(f"Train Dataset: {len(train_dataset)} samples, Val Dataset: {len(val_dataset)} samples, Test Dataset: {len(test_dataset)} samples")
+    else:
+        raise ValueError("Season boundaries not found.")
 
+    # --- Create Distributed Samplers and DataLoaders ---
     train_sampler = SequentialDistributedSampler(train_dataset, num_replicas=world_size, rank=rank)
     val_sampler = SequentialDistributedSampler(val_dataset, num_replicas=world_size, rank=rank)
     test_sampler = SequentialDistributedSampler(test_dataset, num_replicas=world_size, rank=rank)
@@ -269,6 +325,8 @@ def initialize_dataloader(graph_file, params):
     test_loader = DataLoader(test_dataset, batch_size=params["batch_size"], sampler=test_sampler, num_workers=1, pin_memory=True)
 
     return train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler
+
+
 
 def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_size, local_rank):
     """Train the STGCN model using distributed training."""
@@ -291,6 +349,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
         c=params["hidden_channels"],
         bw_size=params["input_steps"],
         fw_size=params["output_steps"],
+        num_heads=params["num_heads"],
         device=device,
         control_str=params["control_str"]
     ).to(device)
@@ -364,14 +423,13 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
 
 def evaluate_best_model(graph, checkpoint_path, params, device):
     """Load the best model and evaluate (rank 0 only, no all_reduce)."""
-    if dist.get_rank() != 0:
-        return  # Only rank 0 evaluates the best model
 
-    _, _, test_loader, graph, target_node_indices = initialize_dataloader(graph_file, params) # graph is now standardized
+    _, _, test_loader, graph, target_node_indices, _ = initialize_dataloader(graph_file, params) # graph is now standardized
     model = STGCN_WAVE(
         c=params["hidden_channels"],
         bw_size=params["input_steps"],
         fw_size=params["output_steps"],
+        num_heads=params["num_heads"],
         device=device,
         control_str=params["control_str"]
     ).to(device)
@@ -459,37 +517,43 @@ if __name__ == "__main__":
 
     # Define hyperparameters dictionary
     params = {
-        "epochs": 10,
-        "batch_size": 1,
+        "epochs": 300,
+        "batch_size": 8,
         "learning_rate": 0.001,
-        "input_steps": 24,
+        "input_steps": 48,
         "output_steps": 12,
-        "control_str": "TSTGT",
-        "optimizer": "rmsprop",
+        "control_str": "TTSS",
+        "optimizer": "adamw",
         "lr_weight_decay": 1e-4,
-        "lr_scheduler_patience": 25,
+        "lr_scheduler_patience": 5,
         "lr_scheduler_factor": 0.5,
         "rmsprop_step_size": 0.5,
         "rmsprop_gamma": 0.7,
         "hidden_channels": [1, 16, 32, 64, 32, 128],
-        "train_ratio": 0.8,
-        "val_ratio": 0.1,
-        "test_ratio": 0.1,
-        "criterion": "mse"
+        "train_seasons": 4,
+        "val_seasons": 1,
+        "test_seasons": 2,
+        "criterion": "mse",
+        "year_start": 2012,
+        "year_end": 2018,
+        "month_start": 5,
+        "month_end": 9,
+        "num_heads": 4
     }
+    
     rank, world_size, device, local_rank = init_distributed(args.scheduler)
-    graph_file = "data/graph_2016_2018_months_5-9.dgl"
+    graph_file = f"data/graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
 
     # Set random seed for reproducibility
     set_seed(42)
     
     if args.mode == "train":
-        checkpoint_path = f"checkpoints/stgcnwave_epoch{params['epochs']}_lr{params['learning_rate']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}.pth"
+        checkpoint_path = f"checkpoints/stgcnwave_heads{params['num_heads']}_epoch{params['epochs']}_lr{params['learning_rate']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}_y{params['year_start']}_{params['year_end']}_m{params['month_start']}-{params['month_end']}.pt"
         print(f"Training model")
         total_time, total_time_minutes, best_val_loss = train_stgcn(graph_file, checkpoint_path, args, params, device=device, rank=rank, world_size=world_size, local_rank=local_rank)
         print(f"Evaluating model at {checkpoint_path}")
-        best_loss, best_nse = evaluate_best_model(graph_file, checkpoint_path, params, device)
         if rank == 0:
+            best_loss, best_nse = evaluate_best_model(graph_file, checkpoint_path, params, device)
             print(f"\n========== Training Summary ==========")
             print(f"Total Training Time: {total_time:.2f} seconds ({total_time_minutes:.2f} minutes)")
             print(f"Final Validation Loss: {best_val_loss:.4f}")
@@ -499,8 +563,8 @@ if __name__ == "__main__":
             print("======================================\n")
     elif args.mode == "evaluate":
         print(f"Evaluating model at {args.checkpoint}")
-        best_loss, best_nse = evaluate_best_model(graph_file, args.checkpoint, params, device)
         if rank == 0:
+            best_loss, best_nse = evaluate_best_model(graph_file, args.checkpoint, params, device)
             print(f"\n========== Evaluation Summary ==========")
             print(f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
             print("======================================\n")
