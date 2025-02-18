@@ -47,7 +47,7 @@ def init_distributed(scheduler):
     # Initialize process group only if running distributed
     if world_size > 1:
         dist.init_process_group(backend="nccl" if use_cuda else "gloo", init_method="env://", world_size=world_size, rank=rank)
-
+    
     print(f"Rank {rank} initialized with world size {world_size} on device {device} (CUDA: {use_cuda}).")
 
     return rank, world_size, device, local_rank
@@ -247,9 +247,6 @@ def initialize_dataloader(graph_file, params):
     if rank == 0:
         print(f"After Standardization: Features Shape: {graph.ndata['features'].shape}, Labels Shape: {graph.ndata['labels'].shape}")
 
-    # Start timing
-    start_time = time.time()
-
     dataset = SlidingWindowDataset(node_features, discharge_labels, params["input_steps"], params["output_steps"], target_node_indices)
     
     train_end = int(len(dataset) * params["train_ratio"])
@@ -323,6 +320,8 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     if rank == 0:
         print("Starting training loop...")
 
+    # Start timing
+    start_time = time.time()
     for epoch in range(params["epochs"]):
         train_sampler.set_epoch(epoch)
         if device.type == "cuda":
@@ -460,8 +459,8 @@ if __name__ == "__main__":
 
     # Define hyperparameters dictionary
     params = {
-        "epochs": 1,
-        "batch_size": 4,
+        "epochs": 10,
+        "batch_size": 1,
         "learning_rate": 0.001,
         "input_steps": 24,
         "output_steps": 12,
@@ -476,10 +475,10 @@ if __name__ == "__main__":
         "train_ratio": 0.8,
         "val_ratio": 0.1,
         "test_ratio": 0.1,
-        "criterion": "weighted_mse"
+        "criterion": "mse"
     }
     rank, world_size, device, local_rank = init_distributed(args.scheduler)
-    graph_file = "data/graph.dgl"
+    graph_file = "data/graph_2016_2018_months_5-9.dgl"
 
     # Set random seed for reproducibility
     set_seed(42)
