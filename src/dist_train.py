@@ -405,7 +405,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             optimizer.step()
 
         # Validate model
-        val_loss, val_nse = evaluate(model, graph, val_loader, target_node_indices, criterion, device)
+        val_loss, val_nse = evaluate(model, graph, val_loader, target_node_indices, device)
 
         # Save best model
         if rank == 0 and val_loss < best_val_loss:
@@ -423,11 +423,10 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     dist.destroy_process_group()
     return total_time, total_time_minutes, best_val_loss
 
-
-def evaluate_best_model(graph, checkpoint_path, params, device):
-    """Load the best model and evaluate (rank 0 only, no all_reduce)."""
-
-    _, _, test_loader, graph, target_node_indices, _ = initialize_dataloader(graph_file, params) # graph is now standardized
+def evaluate_best_model(graph_file, checkpoint_path, params, device):
+    """Load the best model and evaluate on the test set (rank 0 only)."""
+    # 1) Initialize data (test_loader, graph, etc.)
+    _, _, test_loader, graph, target_node_indices, _ = initialize_dataloader(graph_file, params)
     model = STGCN_WAVE(
         c=params["hidden_channels"],
         bw_size=params["input_steps"],
@@ -437,79 +436,142 @@ def evaluate_best_model(graph, checkpoint_path, params, device):
         control_str=params["control_str"]
     ).to(device)
 
+    # 2) Load checkpoint
+    print(f"Rank 0: Loading best model from {checkpoint_path}...")
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    new_state_dict = {k.replace("module.", ""): v for k, v in checkpoint.items()}
+    model.load_state_dict(new_state_dict, strict=False)
+    model.eval()
+
+    # 3) Choose loss criterion (e.g., MSE)
     if params["criterion"].lower() == "mse":
-        criterion = nn.MSELoss()
+        criterion = nn.MSELoss(reduction='none')  # 'none' so we can accumulate manually
     elif params["criterion"].lower() == "mae":
-        criterion = nn.L1Loss()
+        criterion = nn.L1Loss(reduction='none')
     else:
         raise ValueError(f"Unsupported criterion: {params['criterion']}")
 
-    print(f"Rank 0: Loading best model from {checkpoint_path}...")
+    # We'll accumulate all predictions & labels for correct global NSE
+    all_preds = []
+    all_labels = []
 
-    checkpoint = torch.load(checkpoint_path, map_location=device)
-    new_state_dict = {k.replace("module.", ""): v for k, v in checkpoint.items()}  # Fix DDP prefix
-    model.load_state_dict(new_state_dict, strict=False)  # Allow missing keys
-    model.eval()
-
-    total_loss, total_nse = 0.0, 0.0
-    num_batches = 0
+    # We'll also track total MSE loss properly
+    total_loss = 0.0
+    total_count = 0
 
     with torch.no_grad():
         for batch_inputs, batch_labels in test_loader:
-            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)
-            batch_labels = batch_labels.to(device, non_blocking=True)
+            # (batch, input_steps, num_nodes, channels) => (batch, channels, input_steps, num_nodes)
+            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device)
+            batch_labels = batch_labels.to(device)
 
+            # Forward pass
             predictions = model(batch_inputs, graph)
+            # predictions shape: (batch, 1, input_steps, all_nodes)
+            # we only keep the target_node_indices => shape: (batch, 1, input_steps, #targets)
             predictions = predictions[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
-            if params["criterion"].lower() == "weighted_mse":
-                loss = weighted_mse_loss(predictions, batch_labels)
-            else:
-                loss = criterion(predictions, batch_labels)
+            # => (batch, #targets, output_steps)
 
-            total_loss += loss.item()
-            total_nse += compute_nse(predictions, batch_labels).item()
-            num_batches += 1
+            # For MSE/MAE, compute per-sample or per-element, sum or mean across batch
+            batch_loss = criterion(predictions, batch_labels)  # shape (batch, #targets, output_steps)
+            # We'll do an elementwise average:
+            batch_loss_val = batch_loss.mean().item()
 
-    avg_loss = total_loss / num_batches if num_batches > 0 else 0.0
-    avg_nse = total_nse / num_batches if num_batches > 0 else 0.0
+            # Accumulate total loss
+            bs = batch_labels.size(0)
+            total_loss += batch_loss_val * bs
+            total_count += bs
 
-    return avg_loss, avg_nse
+            # Store predictions & labels for global NSE
+            all_preds.append(predictions.cpu())
+            all_labels.append(batch_labels.cpu())
+
+    # 4) Compute average loss across all samples
+    avg_loss = total_loss / total_count if total_count > 0 else 0.0
+
+    # 5) Compute global NSE: flatten all predictions & labels
+    all_preds = torch.cat(all_preds, dim=0).reshape(-1)
+    all_labels = torch.cat(all_labels, dim=0).reshape(-1)
+
+    # SSE
+    sse = ((all_labels - all_preds)**2).sum()
+    # SST
+    sst = ((all_labels - all_labels.mean())**2).sum()
+    if sst > 0:
+        nse = 1 - sse / sst
+    else:
+        nse = float('nan')
+
+    return avg_loss, nse.item()
 
 
-def evaluate(model, graph, test_loader, target_node_indices, criterion, device):
-    """Evaluate model and compute test loss & NSE across all ranks."""
+
+def evaluate(model, graph, loader, target_node_indices, device):
     model.eval()
-    total_loss = torch.tensor(0.0, device=device)
-    total_nse = torch.tensor(0.0, device=device)
-    num_batches = torch.tensor(0, device=device)
+
+    # ------ FIRST PASS: gather all labels to compute their global mean for NSE ------
+    all_targets = []
+    with torch.no_grad():
+        for batch_inputs, batch_labels in loader:
+            all_targets.append(batch_labels.to(device))  # shape [batch, output_steps, #targets]
+
+    all_targets = torch.cat(all_targets, dim=0).reshape(-1)
+    global_sum = all_targets.sum()
+    global_count = torch.tensor(all_targets.numel(), device=device, dtype=torch.float)
+
+    dist.all_reduce(global_sum, op=dist.ReduceOp.SUM)
+    dist.all_reduce(global_count, op=dist.ReduceOp.SUM)
+    global_mean = global_sum / global_count
+
+    # ------ SECOND PASS: compute SSE, SST, and also track total MSE ------
+    sse = torch.tensor(0.0, device=device)
+    sst = torch.tensor(0.0, device=device)
+    count_agg = torch.tensor(0.0, device=device)  # count how many elements we processed
 
     with torch.no_grad():
-        for batch_inputs, batch_labels in test_loader:
-            batch_inputs = batch_inputs.permute(0, 3, 1, 2)
-            batch_inputs = batch_inputs.to(device, non_blocking=True)
-            batch_labels = batch_labels.to(device, non_blocking=True)
+        for batch_inputs, batch_labels in loader:
+            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device)
+            batch_labels = batch_labels.to(device)
 
-            predictions = model(batch_inputs, graph)
-            predictions = predictions[:,:, :, target_node_indices].squeeze(1).permute(0, 2, 1)
-            if params["criterion"].lower() == "weighted_mse":
-                loss = weighted_mse_loss(predictions, batch_labels)
-            else:
-                loss = criterion(predictions, batch_labels)
+            # forward pass
+            preds = model(batch_inputs, graph)
+            preds = preds[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
+            # => shape [batch, #targets, output_steps]
 
-            total_loss += loss.item()
-            total_nse += compute_nse(predictions, batch_labels).item()
-            num_batches += 1
+            # flatten predictions and labels
+            preds_flat = preds.reshape(-1)
+            labels_flat = batch_labels.reshape(-1)
 
-    # Aggregate results across all ranks
-    dist.all_reduce(total_loss, op=dist.ReduceOp.SUM)
-    dist.all_reduce(total_nse, op=dist.ReduceOp.SUM)
-    dist.all_reduce(num_batches, op=dist.ReduceOp.SUM)
+            # SSE for MSE
+            diff = labels_flat - preds_flat
+            sse_batch = (diff * diff).sum()  # sum of squared errors for this batch
+            sse += sse_batch
 
-    # Compute averages after all_reduce
-    avg_loss = total_loss.item() / num_batches.item() if num_batches.item() > 0 else 0.0
-    avg_nse = total_nse.item() / num_batches.item() if num_batches.item() > 0 else 0.0
+            # also accumulate how many elements we have in this batch
+            count_agg += preds_flat.shape[0]
 
-    return avg_loss, avg_nse
+            # for NSE
+            diff_mean = labels_flat - global_mean
+            sst_batch = (diff_mean * diff_mean).sum()
+            sst += sst_batch
+
+    # reduce across ranks
+    dist.all_reduce(sse, op=dist.ReduceOp.SUM)
+    dist.all_reduce(sst, op=dist.ReduceOp.SUM)
+    dist.all_reduce(count_agg, op=dist.ReduceOp.SUM)
+
+    # ------ Compute average MSE (val_loss) ------
+    if count_agg > 0:
+        val_loss = sse / count_agg  # MSE
+    else:
+        val_loss = torch.tensor(float('nan'), device=device)
+
+    # ------ Compute global NSE ------
+    nse_global = 1.0 - sse / sst if sst > 0 else torch.tensor(float('nan'), device=device)
+
+    return val_loss.item(), nse_global.item()
+
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -520,19 +582,19 @@ if __name__ == "__main__":
 
     # Define hyperparameters dictionary
     params = {
-        "epochs": 30,
-        "batch_size": 8,
-        "learning_rate": 0.0001,
+        "epochs": 50,
+        "batch_size": 16,
+        "learning_rate": 0.0005,
         "input_steps": 48,
         "output_steps": 12,
         "control_str": "TTSS",
         "optimizer": "adamw",
-        "lr_weight_decay": 1e-4,
-        "lr_scheduler_patience": 5,
+        "lr_weight_decay": 0,
+        "lr_scheduler_patience": 10,
         "lr_scheduler_factor": 0.5,
         "rmsprop_step_size": 0.5,
         "rmsprop_gamma": 0.7,
-        "hidden_channels": [1, 16, 32, 64, 32, 128],
+        "hidden_channels": [1, 16, 32, 32, 16, 64],
         "train_seasons": 3,
         "val_seasons": 1,
         "test_seasons": 1,
