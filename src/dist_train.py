@@ -231,11 +231,11 @@ def compute_season_boundaries_from_filename(graph_file, total_timesteps):
     """
     basename = os.path.basename(graph_file)
     # Example filename: "graph_2016_2018_months_5-9.dgl"
-    pattern = r"graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)\.dgl"
+    pattern = r"([A-Za-z0-9_-]+)_graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)\.dgl"
     m = re.match(pattern, basename)
     if not m:
         raise ValueError("Graph file name does not match expected pattern.")
-    start_year, end_year, start_month, end_month = m.groups()
+    _, start_year, end_year, start_month, end_month = m.groups()
     start_year = int(start_year)
     end_year = int(end_year)
     num_seasons = end_year - start_year + 1
@@ -305,7 +305,10 @@ def initialize_dataloader(graph_file, params):
         # Assuming chronological order: oldest seasons for training, then validation, then test.
         train_seasons = seasonal_datasets[:train_count]
         val_seasons = seasonal_datasets[train_count:train_count + val_count]
-        test_seasons = seasonal_datasets[train_count + val_count:]
+        if params["test_seasons"] == 0: # if no test seasons specified, reuse validation seasons
+            test_seasons = val_seasons
+        else:
+            test_seasons = seasonal_datasets[train_count + val_count:]
         
         train_dataset = ConcatDataset(train_seasons)
         val_dataset = ConcatDataset(val_seasons)
@@ -517,9 +520,9 @@ if __name__ == "__main__":
 
     # Define hyperparameters dictionary
     params = {
-        "epochs": 300,
+        "epochs": 30,
         "batch_size": 8,
-        "learning_rate": 0.001,
+        "learning_rate": 0.0001,
         "input_steps": 48,
         "output_steps": 12,
         "control_str": "TTSS",
@@ -530,25 +533,26 @@ if __name__ == "__main__":
         "rmsprop_step_size": 0.5,
         "rmsprop_gamma": 0.7,
         "hidden_channels": [1, 16, 32, 64, 32, 128],
-        "train_seasons": 4,
+        "train_seasons": 3,
         "val_seasons": 1,
-        "test_seasons": 2,
+        "test_seasons": 1,
         "criterion": "mse",
         "year_start": 2012,
-        "year_end": 2018,
+        "year_end": 2016,
         "month_start": 5,
         "month_end": 9,
-        "num_heads": 4
+        "num_heads": 2,
+        "basin_name": 'cedar-river-basin'
     }
     
     rank, world_size, device, local_rank = init_distributed(args.scheduler)
-    graph_file = f"data/graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
+    graph_file = f"data/{params['basin_name']}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
 
     # Set random seed for reproducibility
     set_seed(42)
     
     if args.mode == "train":
-        checkpoint_path = f"checkpoints/stgcnwave_heads{params['num_heads']}_epoch{params['epochs']}_lr{params['learning_rate']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}_y{params['year_start']}_{params['year_end']}_m{params['month_start']}-{params['month_end']}.pt"
+        checkpoint_path = f"checkpoints/{params['basin_name']}_stgcnwave_heads{params['num_heads']}_epoch{params['epochs']}_lr{params['learning_rate']}_patience{params['lr_scheduler_patience']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}_y{params['year_start']}_{params['year_end']}_m{params['month_start']}-{params['month_end']}.pt"
         print(f"Training model")
         total_time, total_time_minutes, best_val_loss = train_stgcn(graph_file, checkpoint_path, args, params, device=device, rank=rank, world_size=world_size, local_rank=local_rank)
         print(f"Evaluating model at {checkpoint_path}")
