@@ -600,7 +600,7 @@ if __name__ == "__main__":
         "test_seasons": 1,
         "criterion": "mse",
         "year_start": 2012,
-        "year_end": 2016,
+        "year_end": 2018,
         "month_start": 5,
         "month_end": 9,
         "num_heads": 2,
