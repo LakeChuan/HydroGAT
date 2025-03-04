@@ -366,9 +366,11 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     return total_time, total_time_minutes, best_val_loss
 
 def evaluate_best_model(graph_file, checkpoint_path, params, device):
-    """Load the best model and evaluate on the test set (rank 0 only)."""
-    # 1) Initialize data (test_loader, graph, etc.)
-    _, _, test_loader, graph, target_node_indices, _ = initialize_dataloader(graph_file, params)
+    """Load the best model and evaluate on the test set (rank 0 only) on the original scale."""
+    # 1) Initialize data (test_loader, graph, etc.) and also get the discharge min and max.
+    # Make sure initialize_dataloader is modified to return discharge_min and discharge_max.
+    _, _, test_loader, graph, target_node_indices, _, discharge_min, discharge_max = initialize_dataloader(graph_file, params)
+    
     model = STGCN_WAVE(
         c=params["hidden_channels"],
         bw_size=params["input_steps"],
@@ -385,59 +387,54 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     model.load_state_dict(new_state_dict, strict=False)
     model.eval()
 
-    # 3) Choose loss criterion (e.g., MSE)
+    # 3) Choose loss criterion (e.g., MSE) -- we will compute loss on the original scale.
     if params["criterion"].lower() == "mse":
-        criterion = nn.MSELoss(reduction='none')  # 'none' so we can accumulate manually
+        criterion = nn.MSELoss(reduction='none')
     elif params["criterion"].lower() == "mae":
         criterion = nn.L1Loss(reduction='none')
     else:
         raise ValueError(f"Unsupported criterion: {params['criterion']}")
 
-    # We'll accumulate all predictions & labels for correct global NSE
     all_preds = []
     all_labels = []
 
-    # We'll also track total MSE loss properly
     total_loss = 0.0
     total_count = 0
 
     with torch.no_grad():
         for batch_inputs, batch_future_precip, batch_labels in test_loader: 
-            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True) # (batch_size, input_steps, num_nodes, num_features)
-            batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device, non_blocking=True) 
-            batch_labels = batch_labels.to(device, non_blocking=True)
+            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)  # (B, n_channels, input_steps, num_nodes)
+            batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device, non_blocking=True)
+            batch_labels = batch_labels.to(device, non_blocking=True)  # These are normalized labels, shape (B, output_steps, #targets)
 
-            # Forward pass
+            # Forward pass: predictions are on normalized scale.
             predictions = model(batch_inputs, batch_future_precip, graph)
-            # predictions shape: (batch, 1, input_steps, all_nodes)
-            # we only keep the target_node_indices => shape: (batch, 1, input_steps, #targets)
-            predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)
-            # => (batch, #targets, output_steps)
+            # predictions shape: (B, output_steps, all_nodes)
+            # Select target nodes and rearrange:
+            predictions = predictions[:, :, target_node_indices]  # (B, output_steps, #targets)
 
-            # For MSE/MAE, compute per-sample or per-element, sum or mean across batch
-            batch_loss = criterion(predictions, batch_labels)  # shape (batch, #targets, output_steps)
-            # We'll do an elementwise average:
+            # Invert normalization to get predictions and labels on the original scale.
+            # Note: We use log_transform=True since that was used in normalization.
+            predictions_orig = utils.invert_min_max_normalize(predictions, discharge_min, discharge_max, log_transform=True)
+            labels_orig = utils.invert_min_max_normalize(batch_labels, discharge_min, discharge_max, log_transform=True)
+
+            # Compute loss on original scale:
+            batch_loss = criterion(predictions_orig, labels_orig)  # shape: (B, #targets, output_steps)
             batch_loss_val = batch_loss.mean().item()
 
-            # Accumulate total loss
             bs = batch_labels.size(0)
             total_loss += batch_loss_val * bs
             total_count += bs
 
-            # Store predictions & labels for global NSE
-            all_preds.append(predictions.cpu())
-            all_labels.append(batch_labels.cpu())
+            all_preds.append(predictions_orig.cpu())
+            all_labels.append(labels_orig.cpu())
 
-    # 4) Compute average loss across all samples
     avg_loss = total_loss / total_count if total_count > 0 else 0.0
 
-    # 5) Compute global NSE: flatten all predictions & labels
     all_preds = torch.cat(all_preds, dim=0).reshape(-1)
     all_labels = torch.cat(all_labels, dim=0).reshape(-1)
 
-    # SSE
     sse = ((all_labels - all_preds)**2).sum()
-    # SST
     sst = ((all_labels - all_labels.mean())**2).sum()
     if sst > 0:
         nse = 1 - sse / sst
@@ -445,6 +442,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         nse = float('nan')
 
     return avg_loss, nse.item()
+
 
 def evaluate(model, graph, loader, target_node_indices, device):
     model.eval()
