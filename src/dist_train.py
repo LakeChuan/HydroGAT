@@ -192,6 +192,11 @@ def min_max_normalize(data):
 
 class SlidingWindowDataset(torch.utils.data.Dataset):
     def __init__(self, node_features, discharge_labels, input_steps, output_steps, target_node_indices):
+        """
+        Dataset to include:
+        - Precipitation for all nodes (past + future)
+        - Historical discharge for target nodes
+        """
         self.node_features = node_features.cpu()
         self.discharge_labels = discharge_labels.cpu()
         self.input_steps = input_steps
@@ -204,9 +209,27 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
         return self.num_samples
 
     def __getitem__(self, idx):
-        inputs = self.node_features[:, idx:idx + self.input_steps].permute(1, 0).unsqueeze(-1)
+        """
+        Returns:
+        - Inputs: (past precipitation, past discharge at target nodes) → shape (input_steps, num_nodes, 2)
+        - Future precipitation separately → shape (output_steps, num_nodes, 1)
+        - Labels: (future discharge at target nodes) → shape (output_steps, num_target_nodes)
+        """
+        past_precip = self.node_features[:, idx:idx + self.input_steps].permute(1, 0).unsqueeze(-1)
+        past_discharge = self.discharge_labels[self.target_node_indices, idx:idx + self.input_steps].permute(1, 0).unsqueeze(-1)
+        future_precip = self.node_features[:, idx + self.input_steps:idx + self.input_steps + self.output_steps].permute(1, 0).unsqueeze(-1)
+
+        # Ensure past_discharge matches precipitation shape
+        expanded_discharge = torch.zeros_like(past_precip)  # (input_steps, num_nodes, 1)
+        expanded_discharge[:, self.target_node_indices, :] = past_discharge  # Fill only target nodes
+
+        # Concatenate past precipitation & discharge as inputs
+        past_inputs = torch.cat([past_precip, expanded_discharge], dim=-1)  # Shape: (input_steps, num_nodes, 2)
+
+        # Labels are future discharge at target nodes
         labels = self.discharge_labels[self.target_node_indices, idx + self.input_steps:idx + self.input_steps + self.output_steps]
-        return inputs, labels
+
+        return past_inputs, future_precip, labels  # Shapes: (input_steps, num_nodes, 2), (output_steps, num_nodes, 1), (output_steps, num_target_nodes)
 
 
 def compute_nse(predictions, targets):
@@ -307,6 +330,9 @@ def initialize_dataloader(graph_file, params):
 
     if rank == 0:
         print(f"After Standardization: Features Shape: {node_features.shape}, Labels Shape: {discharge_labels.shape}")
+        # Distribution of features and labels
+        print(f"Features: Min: {node_features.min():.4f}, Max: {node_features.max():.4f}, Mean: {node_features.mean():.4f}, Std: {node_features.std():.4f}")
+        print(f"Labels: Min: {discharge_labels.min():.4f}, Max: {discharge_labels.max():.4f}, Mean: {discharge_labels.mean():.4f}, Std: {discharge_labels.std():.4f}")
 
     # print(f"Rank {rank}: {self.debug_data_statistics(node_features, 'Features'), self.debug_data_statistics(discharge_labels, 'Labels')}")
     # --- Compute seasonal boundaries from the graph file name ---
@@ -426,14 +452,19 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             torch.cuda.empty_cache()
         model.train()
 
-        for batch_inputs, batch_labels in train_loader:
-            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True) # (batch_size, input_steps, num_nodes, num_features)
+        for batch_inputs, batch_future_precip, batch_labels in train_loader: 
+            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True) # (batch_size, n_channels, input_steps, num_nodes)
+            # print(f"Rank {rank}: Batch Inputs Shape: {batch_inputs.shape}")
+            batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device, non_blocking=True) 
+            # print(f"Rank {rank}: Batch Future Precip Shape: {batch_future_precip.shape}")
             batch_labels = batch_labels.to(device, non_blocking=True)
+            # print(f"Rank {rank}: Batch Labels Shape: {batch_labels.shape}")
 
             optimizer.zero_grad()
             with autocast():
-                predictions = model(batch_inputs, graph)
-                predictions = predictions[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
+                predictions = model(batch_inputs, batch_future_precip, graph)
+                # print(f"Rank {rank}: Predictions Shape: {predictions.shape}")
+                predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)
                 if params["criterion"].lower() == "weighted_mse":
                     loss = weighted_mse_loss(predictions, batch_labels)
                 else:
@@ -499,16 +530,16 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     total_count = 0
 
     with torch.no_grad():
-        for batch_inputs, batch_labels in test_loader:
-            # (batch, input_steps, num_nodes, channels) => (batch, channels, input_steps, num_nodes)
-            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device)
-            batch_labels = batch_labels.to(device)
+        for batch_inputs, batch_future_precip, batch_labels in test_loader: 
+            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True) # (batch_size, input_steps, num_nodes, num_features)
+            batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device, non_blocking=True) 
+            batch_labels = batch_labels.to(device, non_blocking=True)
 
             # Forward pass
-            predictions = model(batch_inputs, graph)
+            predictions = model(batch_inputs, batch_future_precip, graph)
             # predictions shape: (batch, 1, input_steps, all_nodes)
             # we only keep the target_node_indices => shape: (batch, 1, input_steps, #targets)
-            predictions = predictions[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
+            predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)
             # => (batch, #targets, output_steps)
 
             # For MSE/MAE, compute per-sample or per-element, sum or mean across batch
@@ -555,7 +586,7 @@ def evaluate(model, graph, loader, target_node_indices, device):
     # ------ FIRST PASS: gather all labels to compute their global mean for NSE ------
     all_targets = []
     with torch.no_grad():
-        for batch_inputs, batch_labels in loader:
+        for batch_inputs, batch_future_precip, batch_labels in loader:
             all_targets.append(batch_labels.to(device))  # shape [batch, output_steps, #targets]
 
     all_targets = torch.cat(all_targets, dim=0).reshape(-1)
@@ -572,13 +603,14 @@ def evaluate(model, graph, loader, target_node_indices, device):
     count_agg = torch.tensor(0.0, device=device)  # count how many elements we processed
 
     with torch.no_grad():
-        for batch_inputs, batch_labels in loader:
+        for batch_inputs, batch_future_precip, batch_labels in loader:
             batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device)
+            batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device)
             batch_labels = batch_labels.to(device)
 
             # forward pass
-            preds = model(batch_inputs, graph)
-            preds = preds[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
+            preds = model(batch_inputs, batch_future_precip, graph)
+            preds = preds[:, :, target_node_indices].permute(0, 2, 1)
             # => shape [batch, #targets, output_steps]
 
             # flatten predictions and labels
@@ -625,10 +657,10 @@ if __name__ == "__main__":
 
     # Define hyperparameters dictionary
     params = {
-        "epochs": 50,
+        "epochs": 10,
         "batch_size": 8,
         "learning_rate": 0.001,
-        "input_steps": 48,
+        "input_steps": 72,
         "output_steps": 12,
         "control_str": "TTSS",
         "optimizer": "adamw",
@@ -637,7 +669,7 @@ if __name__ == "__main__":
         "lr_scheduler_factor": 0.5,
         "rmsprop_step_size": 0.5,
         "rmsprop_gamma": 0.7,
-        "hidden_channels": [1, 16, 32, 32, 16, 32],
+        "hidden_channels": [2, 16, 32, 32, 16, 32],
         "train_seasons": 4,
         "val_seasons": 1,
         "test_seasons": 2,
