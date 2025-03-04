@@ -15,6 +15,7 @@ from torch.utils.data import Subset
 import time
 from torch.utils.data import ConcatDataset
 import re
+from torch.cuda.amp import autocast, GradScaler
 
 def set_seed(seed):
     """Set random seed for reproducibility."""
@@ -168,6 +169,27 @@ def standardize_discharge(graph, target_mask, missing_value=-9999):
     graph.ndata['labels'][target_mask] = standardized
     return graph, mean_discharge, std_discharge
 
+def min_max_normalize(data):
+    """
+    Apply min-max normalization to a torch tensor.
+    
+    Parameters:
+        data (torch.Tensor): Input tensor.
+    
+    Returns:
+        normalized_data (torch.Tensor): Data scaled to [0, 1].
+        min_val (torch.Tensor): Minimum value used for normalization.
+        max_val (torch.Tensor): Maximum value used for normalization.
+    """
+    min_val = data.min()
+    max_val = data.max()
+    range_val = max_val - min_val
+    if range_val == 0:
+        normalized_data = data
+    else:
+        normalized_data = (data - min_val) / range_val
+    return normalized_data, min_val, max_val
+
 class SlidingWindowDataset(torch.utils.data.Dataset):
     def __init__(self, node_features, discharge_labels, input_steps, output_steps, target_node_indices):
         self.node_features = node_features.cpu()
@@ -264,16 +286,29 @@ def initialize_dataloader(graph_file, params):
     if rank == 0:
         print(f"Number of Valid Target Nodes: {len(target_node_indices)}")
 
-    # Standardize the features and labels
-    graph, precip_mean, precip_std = standardize_precipitation(graph)
-    target_mask = (graph.ndata['labels'] != -1)
-    graph, discharge_mean, discharge_std = standardize_discharge(graph, target_mask)
-    node_features = graph.ndata['features']
-    discharge_labels = graph.ndata['labels']
+    # # Standardize the features and labels
+    # graph, precip_mean, precip_std = standardize_precipitation(graph)
+    # target_mask = (graph.ndata['labels'] != -1)
+    # graph, discharge_mean, discharge_std = standardize_discharge(graph, target_mask)
+    # node_features = graph.ndata['features']
+    # discharge_labels = graph.ndata['labels']
+
+    # Apply min-max normalization separately to features and labels
+    normalized_precipitation, precip_min, precip_max = min_max_normalize(node_features)
+    normalized_discharge, discharge_min, discharge_max = min_max_normalize(discharge_labels)
+
+    # Overwrite the original data with normalized values
+    graph.ndata['features'] = normalized_precipitation
+    graph.ndata['labels'] = normalized_discharge
+    node_features = normalized_precipitation
+    discharge_labels = normalized_discharge
+
+    del normalized_discharge, normalized_precipitation
 
     if rank == 0:
         print(f"After Standardization: Features Shape: {node_features.shape}, Labels Shape: {discharge_labels.shape}")
 
+    # print(f"Rank {rank}: {self.debug_data_statistics(node_features, 'Features'), self.debug_data_statistics(discharge_labels, 'Labels')}")
     # --- Compute seasonal boundaries from the graph file name ---
     total_timesteps = node_features.shape[1]
     season_boundaries = compute_season_boundaries_from_filename(graph_file, total_timesteps)
@@ -384,6 +419,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
 
     # Start timing
     start_time = time.time()
+    scaler = GradScaler()
     for epoch in range(params["epochs"]):
         train_sampler.set_epoch(epoch)
         if device.type == "cuda":
@@ -395,14 +431,17 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             batch_labels = batch_labels.to(device, non_blocking=True)
 
             optimizer.zero_grad()
-            predictions = model(batch_inputs, graph)
-            predictions = predictions[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
-            if params["criterion"].lower() == "weighted_mse":
-                loss = weighted_mse_loss(predictions, batch_labels)
-            else:
-                loss = criterion(predictions, batch_labels)
-            loss.backward()
-            optimizer.step()
+            with autocast():
+                predictions = model(batch_inputs, graph)
+                predictions = predictions[:, :, :, target_node_indices].squeeze(1).permute(0, 2, 1)
+                if params["criterion"].lower() == "weighted_mse":
+                    loss = weighted_mse_loss(predictions, batch_labels)
+                else:
+                    loss = criterion(predictions, batch_labels)
+            # Backward pass using GradScaler for mixed precision
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
 
         # Validate model
         val_loss, val_nse = evaluate(model, graph, val_loader, target_node_indices, device)
@@ -504,7 +543,11 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
 
     return avg_loss, nse.item()
 
-
+def debug_data_statistics(data, name="Data"):
+    data_np = data.cpu().numpy()
+    print(f"{name} shape: {data_np.shape}")
+    print(f"{name} min: {data_np.min():.4f}, max: {data_np.max():.4f}")
+    print(f"{name} mean: {data_np.mean():.4f}, std: {data_np.std():.4f}")
 
 def evaluate(model, graph, loader, target_node_indices, device):
     model.eval()
@@ -583,27 +626,27 @@ if __name__ == "__main__":
     # Define hyperparameters dictionary
     params = {
         "epochs": 50,
-        "batch_size": 16,
-        "learning_rate": 0.0005,
+        "batch_size": 8,
+        "learning_rate": 0.001,
         "input_steps": 48,
         "output_steps": 12,
         "control_str": "TTSS",
         "optimizer": "adamw",
-        "lr_weight_decay": 0,
-        "lr_scheduler_patience": 10,
+        "lr_weight_decay": 1e-4,
+        "lr_scheduler_patience": 5,
         "lr_scheduler_factor": 0.5,
         "rmsprop_step_size": 0.5,
         "rmsprop_gamma": 0.7,
-        "hidden_channels": [1, 16, 32, 32, 16, 64],
-        "train_seasons": 3,
+        "hidden_channels": [1, 16, 32, 32, 16, 32],
+        "train_seasons": 4,
         "val_seasons": 1,
-        "test_seasons": 1,
+        "test_seasons": 2,
         "criterion": "mse",
         "year_start": 2012,
         "year_end": 2018,
         "month_start": 5,
         "month_end": 9,
-        "num_heads": 2,
+        "num_heads": 4,
         "basin_name": 'cedar-river-basin'
     }
     
