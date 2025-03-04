@@ -522,7 +522,7 @@ if __name__ == "__main__":
 
     # Define hyperparameters dictionary
     params = {
-        "epochs": 10,
+        "epochs": 25,
         "batch_size": 8,
         "learning_rate": 0.001,
         "input_steps": 72,
