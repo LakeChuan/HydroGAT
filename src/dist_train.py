@@ -16,14 +16,7 @@ import time
 from torch.utils.data import ConcatDataset
 import re
 from torch.cuda.amp import autocast, GradScaler
-
-def set_seed(seed):
-    """Set random seed for reproducibility."""
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    dgl.random.seed(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+import utils
 
 def init_distributed(scheduler):
     """Initialize the distributed environment and set the device accordingly."""
@@ -101,95 +94,6 @@ class SequentialDistributedSampler(Sampler):
     def __len__(self):
         return self.num_samples
 
-
-def standardize_precipitation(graph):
-    """
-    Applies a log1p transformation followed by min–max scaling to the precipitation data.
-    Assumes graph.ndata['features'] contains precipitation for all nodes with shape (num_nodes, timesteps).
-    
-    Returns:
-        graph: The graph with standardized precipitation features.
-        min_val: Minimum value of the log-transformed precipitation.
-        max_val: Maximum value of the log-transformed precipitation.
-    """
-    # Extract precipitation data
-    precip = graph.ndata['features']  # shape: (num_nodes, timesteps)
-    
-    # Apply log1p transformation so that 0 remains 0
-    precip_log = torch.log1p(precip)
-    
-    # Compute min and max from the log-transformed data
-    min_val = precip_log.min()
-    max_val = precip_log.max()
-    
-    # Avoid division by zero in case all values are equal
-    range_val = max_val - min_val
-    if range_val == 0:
-        scaled_precip = precip_log
-    else:
-        scaled_precip = (precip_log - min_val) / range_val
-    
-    # Assign the scaled precipitation back to the graph
-    graph.ndata['features'] = scaled_precip
-    return graph, min_val, max_val
-
-
-def standardize_discharge(graph, target_mask, missing_value=-9999):
-    """
-    Standardize discharge values (labels) for the target nodes, ignoring missing values.
-    
-    Parameters:
-        graph: A DGL graph with node labels in graph.ndata['labels'].
-        target_mask: A boolean mask indicating target nodes.
-        missing_value: The value representing missing data (default: -9999).
-        
-    Returns:
-        graph: The graph with standardized discharge labels for valid values.
-        mean_discharge: Mean of the valid discharge values.
-        std_discharge: Standard deviation of the valid discharge values.
-    """
-    discharge = graph.ndata['labels'][target_mask]
-    
-    # Create a mask for valid (non-missing) discharge values
-    valid_mask = discharge != missing_value
-    
-    # Compute mean and std only on valid discharge values
-    valid_discharge = discharge[valid_mask]
-    mean_discharge = valid_discharge.mean()
-    std_discharge = valid_discharge.std()
-    
-    # Standardize valid discharge values, leaving missing values unchanged.
-    standardized = torch.where(
-        valid_mask,
-        (discharge - mean_discharge) / std_discharge,
-        torch.tensor(missing_value, dtype=discharge.dtype, device=discharge.device)
-    )
-    
-    # Update the graph's labels for target nodes
-    graph.ndata['labels'][target_mask] = standardized
-    return graph, mean_discharge, std_discharge
-
-def min_max_normalize(data):
-    """
-    Apply min-max normalization to a torch tensor.
-    
-    Parameters:
-        data (torch.Tensor): Input tensor.
-    
-    Returns:
-        normalized_data (torch.Tensor): Data scaled to [0, 1].
-        min_val (torch.Tensor): Minimum value used for normalization.
-        max_val (torch.Tensor): Maximum value used for normalization.
-    """
-    min_val = data.min()
-    max_val = data.max()
-    range_val = max_val - min_val
-    if range_val == 0:
-        normalized_data = data
-    else:
-        normalized_data = (data - min_val) / range_val
-    return normalized_data, min_val, max_val
-
 class SlidingWindowDataset(torch.utils.data.Dataset):
     def __init__(self, node_features, discharge_labels, input_steps, output_steps, target_node_indices):
         """
@@ -231,37 +135,6 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
 
         return past_inputs, future_precip, labels  # Shapes: (input_steps, num_nodes, 2), (output_steps, num_nodes, 1), (output_steps, num_target_nodes)
 
-
-def compute_nse(predictions, targets):
-    """Compute Nash-Sutcliffe Efficiency (NSE) score."""
-    numerator = torch.sum((targets - predictions) ** 2)
-    denominator = torch.sum((targets - torch.mean(targets)) ** 2)
-    return 1 - (numerator / denominator)
-
-def weighted_mse_loss(predictions, targets, alpha=10):
-    """
-    Computes MSE loss but assigns higher weight to discharge variations.
-    
-    Parameters:
-    - predictions: Model output (batch_size, output_steps, 40 target nodes)
-    - targets: Ground truth discharge values (batch_size, output_steps, 40 target nodes)
-    - alpha: Weight multiplier for significant discharge changes
-    
-    Returns:
-    - Weighted MSE loss
-    """
-    mse_loss = (predictions - targets) ** 2
-
-    # Compute absolute discharge change over time
-    discharge_change = torch.abs(targets[:, 1:] - targets[:, :-1])  # (batch_size, output_steps-1, 40)
-
-    # Compute weight: More weight to time steps where discharge changes significantly
-    weights = 1 + alpha * (discharge_change > 0.01).float()  # Threshold ensures focus on significant changes
-
-    # Apply weights (expand weights to match shape of loss tensor)
-    weighted_loss = mse_loss[:, 1:] * weights
-
-    return weighted_loss.mean()
 
 
 def compute_season_boundaries_from_filename(graph_file, total_timesteps):
@@ -310,15 +183,15 @@ def initialize_dataloader(graph_file, params):
         print(f"Number of Valid Target Nodes: {len(target_node_indices)}")
 
     # # Standardize the features and labels
-    # graph, precip_mean, precip_std = standardize_precipitation(graph)
+    # graph, precip_mean, precip_std = utils.standardize_precipitation(graph)
     # target_mask = (graph.ndata['labels'] != -1)
-    # graph, discharge_mean, discharge_std = standardize_discharge(graph, target_mask)
+    # graph, discharge_mean, discharge_std = utils.standardize_discharge(graph, target_mask)
     # node_features = graph.ndata['features']
     # discharge_labels = graph.ndata['labels']
 
     # Apply min-max normalization separately to features and labels
-    normalized_precipitation, precip_min, precip_max = min_max_normalize(node_features, log_transform=True, replace_neg_with_zero=True)
-    normalized_discharge, discharge_min, discharge_max = min_max_normalize(discharge_labels, log_transform=True, replace_neg_with_zero=True)
+    normalized_precipitation, precip_min, precip_max = utils.min_max_normalize(node_features, log_transform=True, replace_neg_with_zero=True)
+    normalized_discharge, discharge_min, discharge_max = utils.min_max_normalize(discharge_labels, log_transform=True, replace_neg_with_zero=True)
 
     # Overwrite the original data with normalized values
     graph.ndata['features'] = normalized_precipitation
@@ -334,7 +207,6 @@ def initialize_dataloader(graph_file, params):
         print(f"Features: Min: {node_features.min():.4f}, Max: {node_features.max():.4f}, Mean: {node_features.mean():.4f}, Std: {node_features.std():.4f}")
         print(f"Labels: Min: {discharge_labels.min():.4f}, Max: {discharge_labels.max():.4f}, Mean: {discharge_labels.mean():.4f}, Std: {discharge_labels.std():.4f}")
 
-    # print(f"Rank {rank}: {self.debug_data_statistics(node_features, 'Features'), self.debug_data_statistics(discharge_labels, 'Labels')}")
     # --- Compute seasonal boundaries from the graph file name ---
     total_timesteps = node_features.shape[1]
     season_boundaries = compute_season_boundaries_from_filename(graph_file, total_timesteps)
@@ -466,7 +338,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
                 # print(f"Rank {rank}: Predictions Shape: {predictions.shape}")
                 predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)
                 if params["criterion"].lower() == "weighted_mse":
-                    loss = weighted_mse_loss(predictions, batch_labels)
+                    loss = utils.weighted_mse_loss(predictions, batch_labels)
                 else:
                     loss = criterion(predictions, batch_labels)
             # Backward pass using GradScaler for mixed precision
@@ -573,12 +445,6 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         nse = float('nan')
 
     return avg_loss, nse.item()
-
-def debug_data_statistics(data, name="Data"):
-    data_np = data.cpu().numpy()
-    print(f"{name} shape: {data_np.shape}")
-    print(f"{name} min: {data_np.min():.4f}, max: {data_np.max():.4f}")
-    print(f"{name} mean: {data_np.mean():.4f}, std: {data_np.std():.4f}")
 
 def evaluate(model, graph, loader, target_node_indices, device):
     model.eval()
