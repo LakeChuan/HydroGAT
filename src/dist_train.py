@@ -260,7 +260,7 @@ def initialize_dataloader(graph_file, params):
     val_loader = DataLoader(val_dataset, batch_size=params["batch_size"], sampler=val_sampler, num_workers=1, pin_memory=True)
     test_loader = DataLoader(test_dataset, batch_size=params["batch_size"], sampler=test_sampler, num_workers=1, pin_memory=True)
 
-    return train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler
+    return train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max
 
 
 
@@ -276,7 +276,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     if rank == 0:
         print("Loading graph...")
     
-    train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler = initialize_dataloader(graph_file, params) # graph is now standardized
+    train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max  = initialize_dataloader(graph_file, params) # graph is now standardized
 
     if rank == 0:
         print(f"Initializing model on device {device}...")
@@ -370,7 +370,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     # 1) Initialize data (test_loader, graph, etc.) and also get the discharge min and max.
     # Make sure initialize_dataloader is modified to return discharge_min and discharge_max.
     # train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler
-    _, _, test_loader, graph, target_node_indices, _ = initialize_dataloader(graph_file, params)
+    _, _, test_loader, graph, target_node_indices, _, discharge_min, discharge_max = initialize_dataloader(graph_file, params)
     
     model = STGCN_WAVE(
         c=params["hidden_channels"],
@@ -412,7 +412,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
             predictions = model(batch_inputs, batch_future_precip, graph)
             # predictions shape: (B, output_steps, all_nodes)
             # Select target nodes and rearrange:
-            predictions = predictions[:, :, target_node_indices]  # (B, output_steps, #targets)
+            predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)
 
             # Invert normalization to get predictions and labels on the original scale.
             # Note: We use log_transform=True since that was used in normalization.
