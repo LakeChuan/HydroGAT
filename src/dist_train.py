@@ -369,7 +369,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     """Load the best model and evaluate on the test set (rank 0 only) on the original scale."""
     # 1) Initialize data (test_loader, graph, etc.) and also get the discharge min and max.
     # Make sure initialize_dataloader is modified to return discharge_min and discharge_max.
-    _, _, test_loader, graph, target_node_indices, _, discharge_min, discharge_max = initialize_dataloader(graph_file, params)
+    # train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler
+    _, _, test_loader, graph, target_node_indices, _ = initialize_dataloader(graph_file, params)
     
     model = STGCN_WAVE(
         c=params["hidden_channels"],
