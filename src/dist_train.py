@@ -17,6 +17,8 @@ from torch.utils.data import ConcatDataset
 import re
 from torch.cuda.amp import autocast, GradScaler
 import utils
+import pandas as pd
+import matplotlib.pyplot as plt
 
 def init_distributed(scheduler):
     """Initialize the distributed environment and set the device accordingly."""
@@ -260,7 +262,7 @@ def initialize_dataloader(graph_file, params):
     val_loader = DataLoader(val_dataset, batch_size=params["batch_size"], sampler=val_sampler, num_workers=1, pin_memory=True)
     test_loader = DataLoader(test_dataset, batch_size=params["batch_size"], sampler=test_sampler, num_workers=1, pin_memory=True)
 
-    return train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max
+    return train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max, test_seasons, season_boundaries
 
 
 
@@ -276,7 +278,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     if rank == 0:
         print("Loading graph...")
     
-    train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max  = initialize_dataloader(graph_file, params) # graph is now standardized
+    train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max, _, _  = initialize_dataloader(graph_file, params) # graph is now standardized
 
     if rank == 0:
         print(f"Initializing model on device {device}...")
@@ -365,12 +367,60 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     dist.destroy_process_group()
     return total_time, total_time_minutes, best_val_loss
 
+
+def initialize_eval_dataloader(graph_file, params):
+    # Load the graph and add self-loops.
+    graphs = dgl.load_graphs(graph_file)[0]
+    graph = graphs[0].to(device)
+    graph = dgl.add_self_loop(graph)
+    # Get node features and discharge labels.
+    node_features = graph.ndata['features']  # shape: (num_nodes, timesteps)
+    discharge_labels = graph.ndata['labels']   # shape: (num_nodes, timesteps)
+    # Find valid target nodes.
+    valid_target_mask = (discharge_labels != -1).any(dim=1)
+    target_node_indices = torch.where(valid_target_mask)[0]
+    print(f"Number of Valid Target Nodes: {len(target_node_indices)}")
+    # Normalize features and labels.
+    # Apply min-max normalization separately to features and labels
+    normalized_precipitation, precip_min, precip_max = utils.min_max_normalize(node_features, log_transform=True, replace_neg_with_zero=True)
+    normalized_discharge, discharge_min, discharge_max = utils.min_max_normalize(discharge_labels, log_transform=True, replace_neg_with_zero=True)
+
+    graph.ndata['features'] = normalized_precipitation
+    graph.ndata['labels'] = normalized_discharge
+    # Compute seasonal boundaries and create sliding window datasets.
+    total_timesteps = normalized_precipitation.shape[1]
+    season_boundaries = compute_season_boundaries_from_filename(graph_file, total_timesteps)
+    print("Season boundaries computed:", season_boundaries)
+    seasonal_datasets = []
+    for (start, end) in season_boundaries:
+        season_features = normalized_precipitation[:, start:end]
+        season_labels = normalized_discharge[:, start:end]
+        season_dataset = SlidingWindowDataset(season_features, season_labels,
+                                                params["input_steps"], params["output_steps"],
+                                                target_node_indices)
+        seasonal_datasets.append(season_dataset)
+    # Split datasets based on test seasons.
+    train_count = params["train_seasons"]
+    val_count = params["val_seasons"]
+    test_seasons = params["test_seasons"]
+    total_seasons = len(seasonal_datasets)
+    if total_seasons != (train_count + val_count + test_seasons):
+        raise ValueError("Season count mismatch.")
+    test_datasets = seasonal_datasets[train_count + val_count:]
+    from torch.utils.data import ConcatDataset
+    test_dataset = ConcatDataset(test_datasets)
+    # Build a plain DataLoader (without DistributedSampler).
+    test_loader = DataLoader(test_dataset, batch_size=params["batch_size"],
+                             shuffle=False, num_workers=1, pin_memory=True)
+    return test_loader, graph, target_node_indices, discharge_min, discharge_max
+
 def evaluate_best_model(graph_file, checkpoint_path, params, device):
-    """Load the best model and evaluate on the test set (rank 0 only) on the original scale."""
-    # 1) Initialize data (test_loader, graph, etc.) and also get the discharge min and max.
-    # Make sure initialize_dataloader is modified to return discharge_min and discharge_max.
-    # train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler
-    _, _, test_loader, graph, target_node_indices, _, discharge_min, discharge_max = initialize_dataloader(graph_file, params)
+    """Load the best model and evaluate on the test set (rank 0 only) on the original scale.
+       Also plots observed (PBS) vs. predicted discharge for each target node.
+    """
+    # 1) Initialize data and get discharge scaling parameters.
+    # Modify initialize_dataloader to return discharge_min and discharge_max.
+    test_loader, graph, target_node_indices, discharge_min, discharge_max = initialize_eval_dataloader(graph_file, params)
     
     model = STGCN_WAVE(
         c=params["hidden_channels"],
@@ -388,7 +438,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     model.load_state_dict(new_state_dict, strict=False)
     model.eval()
 
-    # 3) Choose loss criterion (e.g., MSE) -- we will compute loss on the original scale.
+    # 3) Choose loss criterion (MSE or MAE) -- we'll compute metrics on the original scale.
     if params["criterion"].lower() == "mse":
         criterion = nn.MSELoss(reduction='none')
     elif params["criterion"].lower() == "mae":
@@ -398,7 +448,6 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
 
     all_preds = []
     all_labels = []
-
     total_loss = 0.0
     total_count = 0
 
@@ -406,23 +455,21 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         for batch_inputs, batch_future_precip, batch_labels in test_loader: 
             batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)  # (B, n_channels, input_steps, num_nodes)
             batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device, non_blocking=True)
-            batch_labels = batch_labels.to(device, non_blocking=True)  # These are normalized labels, shape (B, output_steps, #targets)
+            batch_labels = batch_labels.to(device, non_blocking=True)  # shape: (B, output_steps, #targets)
 
             # Forward pass: predictions are on normalized scale.
             predictions = model(batch_inputs, batch_future_precip, graph)
             # predictions shape: (B, output_steps, all_nodes)
-            # Select target nodes and rearrange:
-            predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)
+            # Select only target nodes and rearrange:
+            predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)  # (B, #targets, output_steps)
 
-            # Invert normalization to get predictions and labels on the original scale.
-            # Note: We use log_transform=True since that was used in normalization.
+            # Invert normalization to get original-scale values.
             predictions_orig = utils.invert_min_max_normalize(predictions, discharge_min, discharge_max, log_transform=True)
             labels_orig = utils.invert_min_max_normalize(batch_labels, discharge_min, discharge_max, log_transform=True)
 
-            # Compute loss on original scale:
-            batch_loss = criterion(predictions_orig, labels_orig)  # shape: (B, #targets, output_steps)
+            # Compute loss on original scale.
+            batch_loss = criterion(predictions_orig, labels_orig)  # (B, #targets, output_steps)
             batch_loss_val = batch_loss.mean().item()
-
             bs = batch_labels.size(0)
             total_loss += batch_loss_val * bs
             total_count += bs
@@ -432,17 +479,113 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
 
     avg_loss = total_loss / total_count if total_count > 0 else 0.0
 
-    all_preds = torch.cat(all_preds, dim=0).reshape(-1)
-    all_labels = torch.cat(all_labels, dim=0).reshape(-1)
+    # Concatenate along the batch dimension.
+    all_preds = torch.cat(all_preds, dim=0)  # Expected shape: (total_samples, #targets, output_steps)
+    all_labels = torch.cat(all_labels, dim=0)  # Same shape
 
-    sse = ((all_labels - all_preds)**2).sum()
-    sst = ((all_labels - all_labels.mean())**2).sum()
-    if sst > 0:
-        nse = 1 - sse / sst
-    else:
-        nse = float('nan')
+    # Compute overall NSE on original scale.
+    preds_flat = all_preds.reshape(-1)
+    labels_flat = all_labels.reshape(-1)
+    sse = ((labels_flat - preds_flat)**2).sum()
+    sst = ((labels_flat - labels_flat.mean())**2).sum()
+    nse_overall = 1 - sse / sst if sst > 0 else float('nan')
 
-    return avg_loss, nse.item()
+    print(f"Test Loss: {avg_loss:.4f}, Overall NSE (without stitching): {nse_overall:.4f}")
+
+    # --- Stitch the sliding-window predictions into a continuous series ---
+    N_samples, n_targets, O = all_preds.shape
+    T_total = N_samples + O - 1
+    pred_cont = np.zeros((n_targets, T_total))
+    label_cont = np.zeros((n_targets, T_total))
+    count_arr = np.zeros(T_total)
+    all_preds_np = all_preds.numpy()
+    all_labels_np = all_labels.numpy()
+    for i in range(N_samples):
+        for j in range(O):
+            pred_cont[:, i+j] += all_preds_np[i, :, j]
+            label_cont[:, i+j] += all_labels_np[i, :, j]
+            count_arr[i+j] += 1
+    valid_mask = (count_arr > 0)
+    pred_cont[:, valid_mask] /= count_arr[valid_mask]
+    label_cont[:, valid_mask] /= count_arr[valid_mask]
+
+    # --- Compute overall metrics on the stitched series per target ---
+    overall_metrics = {}
+    for t in range(n_targets):
+        obs_all = label_cont[t, :]
+        pred_all = pred_cont[t, :]
+        sse_all = np.sum((obs_all - pred_all) ** 2)
+        sst_all = np.sum((obs_all - np.mean(obs_all)) ** 2)
+        overall_nse = 1 - sse_all/sst_all if sst_all > 0 else np.nan
+        overall_r2 = np.nan if np.std(obs_all)==0 or np.std(pred_all)==0 else (np.corrcoef(obs_all, pred_all)[0, 1])**2
+        overall_metrics[t] = {'nse': overall_nse, 'r2': overall_r2}
+
+    # --- Create a scatter plot using the stitched data ---
+    fig, axes = plt.subplots(6, 3, figsize=(15, 20))
+    axes = axes.flatten()
+    for t in range(n_targets):
+        obs_all = label_cont[t, :]
+        pred_all = pred_cont[t, :]
+        sse_t = np.sum((obs_all - pred_all) ** 2)
+        sst_t = np.sum((obs_all - np.mean(obs_all)) ** 2)
+        stitched_nse = 1 - sse_t/sst_t if sst_t > 0 else np.nan
+        stitched_r2 = np.nan if np.std(obs_all)==0 or np.std(pred_all)==0 else (np.corrcoef(obs_all, pred_all)[0, 1])**2
+        ax = axes[t]
+        ax.scatter(obs_all, pred_all, s=4, alpha=0.8)
+        min_val = min(obs_all.min(), pred_all.min())
+        max_val = max(obs_all.max(), pred_all.max())
+        ax.plot([min_val, max_val], [min_val, max_val], 'r--', label="Ideal")
+        overall_nse = overall_metrics[t]['nse']
+        overall_r2 = overall_metrics[t]['r2']
+        ax.set_title(f"Target {t} (NSE {overall_nse:.2f}, R² {overall_r2:.2f})", fontsize=10)
+        ax.set_xlabel("Observed")
+        ax.set_ylabel("Predicted")
+        ax.legend(fontsize="small")
+    for i in range(n_targets, len(axes)):
+        fig.delaxes(axes[i])
+    plt.tight_layout()
+    plt.savefig(checkpoint_path.replace(".pt", "_scatter_stitched.png"), dpi=300)
+
+    # --- Create seasonal time series plots ---
+    test_seasons = params["test_seasons"]  # e.g. 2 years of test data
+    season_length = T_total // test_seasons  # evenly split the stitched series
+    first_test_year = params["year_end"] - test_seasons + 1
+    for season_idx in range(test_seasons):
+        start_idx = season_idx * season_length
+        end_idx = T_total if season_idx == test_seasons - 1 else (season_idx + 1) * season_length
+        hours_in_season = end_idx - start_idx
+        current_year = first_test_year + season_idx
+        season_start_dt = pd.to_datetime(f"{current_year}-{int(params['month_start']):02d}-01 00:00:00")
+        time_axis = pd.date_range(start=season_start_dt, periods=hours_in_season, freq="h")
+        
+        fig, axes = plt.subplots(6, 3, figsize=(15, 20), sharex=True)
+        axes = axes.flatten()
+        for t in range(n_targets):
+            obs_season = label_cont[t, start_idx:end_idx]
+            pred_season = pred_cont[t, start_idx:end_idx]
+            sse_season = np.sum((obs_season - pred_season)**2)
+            sst_season = np.sum((obs_season - np.mean(obs_season))**2)
+            season_nse = 1 - sse_season/sst_season if sst_season > 0 else np.nan
+            season_r2 = np.nan if np.std(obs_season)==0 or np.std(pred_season)==0 else (np.corrcoef(obs_season, pred_season)[0,1])**2
+            overall_nse = overall_metrics[t]['nse']
+            overall_r2 = overall_metrics[t]['r2']
+            ax = axes[t]
+            ax.plot(time_axis, obs_season, label="Observed", color="blue")
+            ax.plot(time_axis, pred_season, label="Predicted", color="green", linestyle="--")
+            ax.set_title(f"Target {t}\nOverall: NSE {overall_nse:.2f}, R² {overall_r2:.2f}\nSeason: NSE {season_nse:.2f}, R² {season_r2:.2f}", fontsize=10)
+            ax.set_xlabel("Time (Hourly)")
+            ax.set_ylabel("Discharge")
+            ax.legend(fontsize="small")
+            ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%m/%d/%Y'))
+            ax.tick_params(axis="x", rotation=45)
+        for i in range(n_targets, len(axes)):
+            fig.delaxes(axes[i])
+        plt.tight_layout()
+        plt.savefig(checkpoint_path.replace(".pt", f"_timeseries_test_{current_year}_stitched.png"), dpi=300)
+        print(f"Saved time series plot for test season {current_year} from {time_axis[0]} to {time_axis[-1]}")
+
+    return avg_loss, nse_overall.item()
+
 
 
 def evaluate(model, graph, loader, target_node_indices, device):
@@ -522,7 +665,7 @@ if __name__ == "__main__":
 
     # Define hyperparameters dictionary
     params = {
-        "epochs": 25,
+        "epochs": 30,
         "batch_size": 8,
         "learning_rate": 0.001,
         "input_steps": 72,
