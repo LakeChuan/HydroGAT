@@ -691,7 +691,7 @@ if __name__ == "__main__":
     }
     
     rank, world_size, device, local_rank = init_distributed(args.scheduler)
-    graph_file = f"data/{params['basin_name']}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
+    graph_file = f"test-data/{params['basin_name']}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
 
     # Set random seed for reproducibility
     utils.set_seed(42)
