@@ -37,6 +37,7 @@ def init_distributed(scheduler):
     use_cuda = torch.cuda.is_available()
 
     if use_cuda:
+        print(f"Debug: local_rank={local_rank}, Available GPUs={torch.cuda.device_count()}")
         torch.cuda.set_device(local_rank)
         device = torch.device(f"cuda:{local_rank}")
     else:
