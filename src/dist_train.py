@@ -349,7 +349,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             scaler.update()
 
         # Validate model
-        val_loss, val_nse = evaluate(model, graph, val_loader, target_node_indices, device)
+        val_loss, val_nse, val_pbias = evaluate(model, graph, val_loader, target_node_indices, device)
 
         # Save best model
         if rank == 0 and val_loss < best_val_loss:
@@ -358,7 +358,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             print(f"Rank {rank}: New Best Model Saved at Epoch {epoch+1} with Validation Loss: {val_loss:.4f} and NSE: {val_nse:.4f}")
 
         scheduler.step(val_loss)
-        print(f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}")
+        print(f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}, PBIAS: {val_pbias:.2f}%")
 
     # End timing
     total_time = time.time() - start_time
@@ -609,6 +609,7 @@ def evaluate(model, graph, loader, target_node_indices, device):
     # ------ SECOND PASS: compute SSE, SST, and also track total MSE ------
     sse = torch.tensor(0.0, device=device)
     sst = torch.tensor(0.0, device=device)
+    sum_diff = torch.tensor(0.0, device=device) # Sum of (observed - predicted) for PBIAS
     count_agg = torch.tensor(0.0, device=device)  # count how many elements we processed
 
     with torch.no_grad():
@@ -631,6 +632,9 @@ def evaluate(model, graph, loader, target_node_indices, device):
             sse_batch = (diff * diff).sum()  # sum of squared errors for this batch
             sse += sse_batch
 
+            # For PBIAS calculation: sum of differences
+            sum_diff += diff.sum()
+
             # also accumulate how many elements we have in this batch
             count_agg += preds_flat.shape[0]
 
@@ -638,11 +642,13 @@ def evaluate(model, graph, loader, target_node_indices, device):
             diff_mean = labels_flat - global_mean
             sst_batch = (diff_mean * diff_mean).sum()
             sst += sst_batch
+            
 
     # reduce across ranks
     dist.all_reduce(sse, op=dist.ReduceOp.SUM)
     dist.all_reduce(sst, op=dist.ReduceOp.SUM)
     dist.all_reduce(count_agg, op=dist.ReduceOp.SUM)
+    dist.all_reduce(sum_diff, op=dist.ReduceOp.SUM) # Reduce the sum of differences
 
     # ------ Compute average MSE (val_loss) ------
     if count_agg > 0:
@@ -653,7 +659,10 @@ def evaluate(model, graph, loader, target_node_indices, device):
     # ------ Compute global NSE ------
     nse_global = 1.0 - sse / sst if sst > 0 else torch.tensor(float('nan'), device=device)
 
-    return val_loss.item(), nse_global.item()
+    # ------ Compute PBIAS ------
+    pbias_global = 100.0 * sum_diff / global_sum if global_sum > 0 else torch.tensor(float('nan'), device=device)
+
+    return val_loss.item(), nse_global.item(), pbias_global.item()
 
 
 
