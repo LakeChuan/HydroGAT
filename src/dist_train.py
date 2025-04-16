@@ -477,6 +477,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
             all_preds.append(predictions_orig.cpu())
             all_labels.append(labels_orig.cpu())
 
+    print(f"Target indices: {target_node_indices}")
     avg_loss = total_loss / total_count if total_count > 0 else 0.0
 
     # Concatenate along the batch dimension.
@@ -521,7 +522,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         overall_metrics[t] = {'nse': overall_nse, 'r2': overall_r2}
 
     # --- Create a scatter plot using the stitched data ---
-    fig, axes = plt.subplots(6, 3, figsize=(15, 20))
+    fig, axes = plt.subplots(3, 6, figsize=(25, 15))
     axes = axes.flatten()
     for t in range(n_targets):
         obs_all = label_cont[t, :]
@@ -558,7 +559,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         season_start_dt = pd.to_datetime(f"{current_year}-{int(params['month_start']):02d}-01 00:00:00")
         time_axis = pd.date_range(start=season_start_dt, periods=hours_in_season, freq="h")
         
-        fig, axes = plt.subplots(6, 3, figsize=(15, 20), sharex=True)
+        fig, axes = plt.subplots(3, 6, figsize=(25, 15), sharex=True)
         axes = axes.flatten()
         for t in range(n_targets):
             obs_season = label_cont[t, start_idx:end_idx]
