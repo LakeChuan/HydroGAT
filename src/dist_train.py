@@ -19,6 +19,7 @@ from torch.cuda.amp import autocast, GradScaler
 import utils
 import pandas as pd
 import matplotlib.pyplot as plt
+import csv
 
 def init_distributed(scheduler):
     """Initialize the distributed environment and set the device accordingly."""
@@ -350,7 +351,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             scaler.update()
 
         # Validate model
-        val_loss, val_nse = evaluate(model, graph, val_loader, target_node_indices, device)
+        val_loss, val_nse, val_pbias = evaluate(model, graph, val_loader, target_node_indices, device)
 
         # Save best model
         if rank == 0 and val_loss < best_val_loss:
@@ -359,7 +360,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             print(f"Rank {rank}: New Best Model Saved at Epoch {epoch+1} with Validation Loss: {val_loss:.4f} and NSE: {val_nse:.4f}")
 
         scheduler.step(val_loss)
-        print(f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}")
+        print(f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}, PBIAS: {val_pbias:.2f}%")
 
     # End timing
     total_time = time.time() - start_time
@@ -478,6 +479,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
             all_preds.append(predictions_orig.cpu())
             all_labels.append(labels_orig.cpu())
 
+    print(f"Target indices: {target_node_indices}")
     avg_loss = total_loss / total_count if total_count > 0 else 0.0
 
     # Concatenate along the batch dimension.
@@ -520,9 +522,52 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         overall_nse = 1 - sse_all/sst_all if sst_all > 0 else np.nan
         overall_r2 = np.nan if np.std(obs_all)==0 or np.std(pred_all)==0 else (np.corrcoef(obs_all, pred_all)[0, 1])**2
         overall_metrics[t] = {'nse': overall_nse, 'r2': overall_r2}
+        # --- Per-target NSE & PBIAS summary ---
+        per_target_metrics = []
+        low_skill = []
 
+        for t in range(n_targets):
+            obs_all  = label_cont[t, :]
+            pred_all = pred_cont[t, :]
+
+            # NSE
+            sse = np.sum((obs_all - pred_all) ** 2)
+            sst = np.sum((obs_all - np.mean(obs_all)) ** 2)
+            nse = 1 - sse / sst if sst > 0 else np.nan
+
+            # PBIAS (%)
+            pbias = 100.0 * np.sum(obs_all - pred_all) / np.sum(obs_all) if np.sum(obs_all) > 0 else np.nan
+
+            per_target_metrics.append((t, nse, pbias))
+
+            if nse < 0.5:           # flag low-skill nodes
+                low_skill.append((t, nse, pbias))
+
+        # --- print table ---
+        print("\n=== Per-target NSE & PBIAS ===")
+        print("{:>6s} {:>10s} {:>10s}".format("ID", "NSE", "PBIAS%"))
+        for tid, nse, pb in per_target_metrics:
+            print("{:6d} {:10.3f} {:10.2f}".format(tid, nse, pb))
+
+        if low_skill:
+            print("\n>>> Targets with NSE < 0.5")
+            for tid, nse, pb in low_skill:
+                print(f"    Node {tid:3d}: NSE={nse:.3f}, PBIAS={pb:.2f}%")
+        else:
+            print("\nAll targets have NSE >= 0.5")
+
+        # --- optional CSV ---
+        base, _ = os.path.splitext(checkpoint_path)
+        csv_path = base + "_per_target_metrics.csv"
+
+        with open(csv_path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["target_id", "nse", "pbias_percent"])
+            writer.writerows(per_target_metrics)
+
+        print(f"\nSaved per-target metrics to {csv_path}")
     # --- Create a scatter plot using the stitched data ---
-    fig, axes = plt.subplots(6, 3, figsize=(15, 20))
+    fig, axes = plt.subplots(3, 6, figsize=(25, 15))
     axes = axes.flatten()
     for t in range(n_targets):
         obs_all = label_cont[t, :]
@@ -559,7 +604,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         season_start_dt = pd.to_datetime(f"{current_year}-{int(params['month_start']):02d}-01 00:00:00")
         time_axis = pd.date_range(start=season_start_dt, periods=hours_in_season, freq="h")
         
-        fig, axes = plt.subplots(6, 3, figsize=(15, 20), sharex=True)
+        fig, axes = plt.subplots(3, 6, figsize=(25, 15), sharex=True)
         axes = axes.flatten()
         for t in range(n_targets):
             obs_season = label_cont[t, start_idx:end_idx]
@@ -609,6 +654,7 @@ def evaluate(model, graph, loader, target_node_indices, device):
     # ------ SECOND PASS: compute SSE, SST, and also track total MSE ------
     sse = torch.tensor(0.0, device=device)
     sst = torch.tensor(0.0, device=device)
+    sum_diff = torch.tensor(0.0, device=device) # Sum of (observed - predicted) for PBIAS
     count_agg = torch.tensor(0.0, device=device)  # count how many elements we processed
 
     with torch.no_grad():
@@ -631,6 +677,9 @@ def evaluate(model, graph, loader, target_node_indices, device):
             sse_batch = (diff * diff).sum()  # sum of squared errors for this batch
             sse += sse_batch
 
+            # For PBIAS calculation: sum of differences
+            sum_diff += diff.sum()
+
             # also accumulate how many elements we have in this batch
             count_agg += preds_flat.shape[0]
 
@@ -638,11 +687,13 @@ def evaluate(model, graph, loader, target_node_indices, device):
             diff_mean = labels_flat - global_mean
             sst_batch = (diff_mean * diff_mean).sum()
             sst += sst_batch
+            
 
     # reduce across ranks
     dist.all_reduce(sse, op=dist.ReduceOp.SUM)
     dist.all_reduce(sst, op=dist.ReduceOp.SUM)
     dist.all_reduce(count_agg, op=dist.ReduceOp.SUM)
+    dist.all_reduce(sum_diff, op=dist.ReduceOp.SUM) # Reduce the sum of differences
 
     # ------ Compute average MSE (val_loss) ------
     if count_agg > 0:
@@ -653,7 +704,10 @@ def evaluate(model, graph, loader, target_node_indices, device):
     # ------ Compute global NSE ------
     nse_global = 1.0 - sse / sst if sst > 0 else torch.tensor(float('nan'), device=device)
 
-    return val_loss.item(), nse_global.item()
+    # ------ Compute PBIAS ------
+    pbias_global = 100.0 * sum_diff / global_sum if global_sum > 0 else torch.tensor(float('nan'), device=device)
+
+    return val_loss.item(), nse_global.item(), pbias_global.item()
 
 
 
