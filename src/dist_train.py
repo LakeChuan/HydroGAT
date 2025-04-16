@@ -526,46 +526,46 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         per_target_metrics = []
         low_skill = []
 
-        for t in range(n_targets):
-            obs_all  = label_cont[t, :]
-            pred_all = pred_cont[t, :]
+    for t in range(n_targets):
+        obs_all  = label_cont[t, :]
+        pred_all = pred_cont[t, :]
 
-            # NSE
-            sse = np.sum((obs_all - pred_all) ** 2)
-            sst = np.sum((obs_all - np.mean(obs_all)) ** 2)
-            nse = 1 - sse / sst if sst > 0 else np.nan
+        # NSE
+        sse = np.sum((obs_all - pred_all) ** 2)
+        sst = np.sum((obs_all - np.mean(obs_all)) ** 2)
+        nse = 1 - sse / sst if sst > 0 else np.nan
 
-            # PBIAS (%)
-            pbias = 100.0 * np.sum(obs_all - pred_all) / np.sum(obs_all) if np.sum(obs_all) > 0 else np.nan
+        # PBIAS (%)
+        pbias = 100.0 * np.sum(obs_all - pred_all) / np.sum(obs_all) if np.sum(obs_all) > 0 else np.nan
 
-            per_target_metrics.append((t, nse, pbias))
+        per_target_metrics.append((t, nse, pbias))
 
-            if nse < 0.5:           # flag low-skill nodes
-                low_skill.append((t, nse, pbias))
+        if nse < 0.5:           # flag low-skill nodes
+            low_skill.append((t, nse, pbias))
 
-        # --- print table ---
-        print("\n=== Per-target NSE & PBIAS ===")
-        print("{:>6s} {:>10s} {:>10s}".format("ID", "NSE", "PBIAS%"))
-        for tid, nse, pb in per_target_metrics:
-            print("{:6d} {:10.3f} {:10.2f}".format(tid, nse, pb))
+    # --- print table ---
+    print("\n=== Per-target NSE & PBIAS ===")
+    print("{:>6s} {:>10s} {:>10s}".format("ID", "NSE", "PBIAS%"))
+    for tid, nse, pb in per_target_metrics:
+        print("{:6d} {:10.3f} {:10.2f}".format(tid, nse, pb))
 
-        if low_skill:
-            print("\n>>> Targets with NSE < 0.5")
-            for tid, nse, pb in low_skill:
-                print(f"    Node {tid:3d}: NSE={nse:.3f}, PBIAS={pb:.2f}%")
-        else:
-            print("\nAll targets have NSE >= 0.5")
+    if low_skill:
+        print("\n>>> Targets with NSE < 0.5")
+        for tid, nse, pb in low_skill:
+            print(f"    Node {tid:3d}: NSE={nse:.3f}, PBIAS={pb:.2f}%")
+    else:
+        print("\nAll targets have NSE >= 0.5")
 
-        # --- optional CSV ---
-        base, _ = os.path.splitext(checkpoint_path)
-        csv_path = base + "_per_target_metrics.csv"
+    # --- optional CSV ---
+    base, _ = os.path.splitext(checkpoint_path)
+    csv_path = base + "_per_target_metrics.csv"
 
-        with open(csv_path, "w", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(["target_id", "nse", "pbias_percent"])
-            writer.writerows(per_target_metrics)
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["target_id", "nse", "pbias_percent"])
+        writer.writerows(per_target_metrics)
 
-        print(f"\nSaved per-target metrics to {csv_path}")
+    print(f"\nSaved per-target metrics to {csv_path}")
     # --- Create a scatter plot using the stitched data ---
     fig, axes = plt.subplots(3, 6, figsize=(25, 15))
     axes = axes.flatten()
@@ -746,7 +746,7 @@ if __name__ == "__main__":
     }
     
     rank, world_size, device, local_rank = init_distributed(args.scheduler)
-    graph_file = f"test-data-output/{params['basin_name']}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
+    graph_file = f"data/{params['basin_name']}/graph-without-catchment-relationship/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
 
     # Set random seed for reproducibility
     utils.set_seed(42)
