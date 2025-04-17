@@ -713,6 +713,7 @@ def evaluate(model, graph, loader, target_node_indices, device):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--graph_dir", type=str, help="Path to the graph file") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/data/cedar-river-basin/graph-without-catchment-relationship
     parser.add_argument("--scheduler", type=str, required=True, choices=["slurm", "pbs"])
     parser.add_argument("--mode", type=str, required=True, choices=["train", "evaluate"])
     parser.add_argument("--checkpoint", type=str, required=False, help="Path to checkpoint (required for evaluation)")
@@ -746,7 +747,7 @@ if __name__ == "__main__":
     }
     
     rank, world_size, device, local_rank = init_distributed(args.scheduler)
-    graph_file = f"data/{params['basin_name']}/graph-without-catchment-relationship/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
+    graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
 
     # Set random seed for reproducibility
     utils.set_seed(42)
