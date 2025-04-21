@@ -521,27 +521,18 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         sst_all = np.sum((obs_all - np.mean(obs_all)) ** 2)
         overall_nse = 1 - sse_all/sst_all if sst_all > 0 else np.nan
         overall_r2 = np.nan if np.std(obs_all)==0 or np.std(pred_all)==0 else (np.corrcoef(obs_all, pred_all)[0, 1])**2
-        overall_metrics[t] = {'nse': overall_nse, 'r2': overall_r2}
         # --- Per-target NSE & PBIAS summary ---
         per_target_metrics = []
         low_skill = []
 
-    for t in range(n_targets):
-        obs_all  = label_cont[t, :]
-        pred_all = pred_cont[t, :]
-
-        # NSE
-        sse = np.sum((obs_all - pred_all) ** 2)
-        sst = np.sum((obs_all - np.mean(obs_all)) ** 2)
-        nse = 1 - sse / sst if sst > 0 else np.nan
-
         # PBIAS (%)
         pbias = 100.0 * np.sum(obs_all - pred_all) / np.sum(obs_all) if np.sum(obs_all) > 0 else np.nan
+        overall_metrics[t] = {'nse': overall_nse, 'r2': overall_r2, 'pbias': pbias}
 
-        per_target_metrics.append((t, nse, pbias))
+        per_target_metrics.append((t, overall_nse, pbias))
 
-        if nse < 0.5:           # flag low-skill nodes
-            low_skill.append((t, nse, pbias))
+        if overall_nse < 0.5:           # flag low-skill nodes
+            low_skill.append((t, overall_nse, pbias))
 
     # --- print table ---
     print("\n=== Per-target NSE & PBIAS ===")
