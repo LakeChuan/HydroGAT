@@ -647,8 +647,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
                      if np.std(obs_season)>0 and np.std(pred_season)>0 else np.nan)
 
             ax = axes[idx]
-            ax.plot(times, obs_season, label="Obs")
-            ax.plot(times, pred_season, label="Pred", linestyle="--")
+            ax.plot(times, obs_season, label="Obs", color="blue")
+            ax.plot(times, pred_season, label="Pred", linestyle="--", color="green")
             ax.set_title(f"Station {sid}\nSeason NSE {nse_s:.2f}, R² {r2_s:.2f}", fontsize=10)
             ax.set_xlabel("Time")
             ax.set_ylabel("Discharge")
