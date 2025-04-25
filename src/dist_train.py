@@ -494,7 +494,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
                     target_node_indices=target_node_indices,  # ← pass this
                     max_cols=4,
                     figsize_per_plot=(4, 4),
-                    filename=checkpoint_path.replace(".pt", "_attn_heads.png")
+                    filename=checkpoint_path.replace(".pt", "_attn_heads.png"),
+                    node_to_station=node_to_station
                 )
 
             # predictions shape: (B, output_steps, all_nodes)
@@ -742,8 +743,9 @@ def evaluate(model, graph, loader, target_node_indices, device):
     return val_loss.item(), nse_global.item(), pbias_global.item()
 
 def extract_and_plot_catchment_attention_heads_from_tensor(
-    attn, graph, target_node_indices, max_cols=4, figsize_per_plot=(4, 4), filename="catchment_attention_heads.png"
-):
+    attn, graph, target_node_indices, max_cols=4, figsize_per_plot=(4, 4), filename="catchment_attention_heads.png",
+    node_to_station=None,  # Optional mapping for station IDs
+    ):
     """
     Visualize catchment attention heads only among target nodes.
 
@@ -752,34 +754,40 @@ def extract_and_plot_catchment_attention_heads_from_tensor(
         graph (DGLGraph): full graph with .edata["edge_type"]
         target_node_indices (Tensor): 1D tensor of target node IDs
     """
-    # Step 1: Reduce attention to (E, H)
+    # Step 1: reduce attention to shape (E, H)
     attn_np = attn.cpu().numpy()
     if attn_np.ndim == 3:
-        attn_np = attn_np[0]  # use first timestep or use mean if needed
-    # shape now: (E, H)
-
-    # Step 2: Get edge list from catchment subgraph
-    catch_mask = (graph.edata["edge_type"] == 1)
+        attn_np = attn_np[0]
+    
+    # Step 2: extract catchment edges
+    catch_mask = (graph.edata['edge_type'] == 1)
     g_catch = dgl.edge_subgraph(graph, catch_mask, relabel_nodes=False)
     eids = g_catch.edata[dgl.EID]
     src, dst = graph.find_edges(eids)
     src, dst = src.cpu().numpy(), dst.cpu().numpy()
 
-    # Convert target_node_indices to numpy and build an index map
+    # Map target nodes to matrix indices
     target_nodes = target_node_indices.cpu().numpy()
     node_to_idx = {nid: i for i, nid in enumerate(target_nodes)}
     num_targets = len(target_nodes)
     num_heads = attn_np.shape[1]
 
-    # Step 3: Prepare figure layout
+    # Build labels for axes
+    if node_to_station:
+        station_labels = [str(node_to_station[int(nid)]) for nid in target_nodes]
+    else:
+        station_labels = [str(nid) for nid in target_nodes]
+
+    # Layout
     cols = min(num_heads, max_cols)
     rows = int(np.ceil(num_heads / cols))
     fig, axes = plt.subplots(rows, cols,
                              figsize=(cols * figsize_per_plot[0], rows * figsize_per_plot[1]),
                              squeeze=False)
 
-    # Step 4: Plot each head
+    # Plot each attention head
     for h in range(num_heads):
+        # build adjacency of attention scores
         A = np.zeros((num_targets, num_targets), dtype=float)
         scores = attn_np[:, h]
         for u, v, w in zip(src, dst, scores):
@@ -787,25 +795,43 @@ def extract_and_plot_catchment_attention_heads_from_tensor(
                 ui = node_to_idx[u]
                 vi = node_to_idx[v]
                 A[ui, vi] = float(w)
+
         r, c = divmod(h, cols)
         ax = axes[r][c]
-        sns.heatmap(A, ax=ax, square=True, cmap="viridis",
-                    vmax=A.max(), cbar_kws={"label": f"Head {h}"})
-        ax.set_xticks(np.arange(num_targets))
-        ax.set_title(f"Head {h}")
-        ax.set_xlabel("Dst node idx")
-        ax.set_ylabel("Src node idx")
+        sns.heatmap(
+            A,
+            ax=ax,
+            square=True,
+            cmap='viridis',
+            vmax=A.max(),
+            cbar_kws={'label': f'Head {h}'},
+            xticklabels=False,
+            yticklabels=False
+        )
+        # set customized tick labels
+        centers = np.arange(num_targets) + 0.5
+        ax.set_xticks(centers)
+        ax.set_yticks(centers)
 
-    for i in range(num_heads, rows * cols):
-        fig.delaxes(axes[i // cols][i % cols])
+        ax.set_xticklabels(station_labels, rotation=90, fontsize='small')
+        ax.set_yticklabels(station_labels, rotation=0, fontsize='small')
+
+        ax.set_xlim(0, num_targets)
+        ax.set_ylim(num_targets, 0)
+
+        ax.set_xlabel('Target station (dst)')
+        ax.set_ylabel('Target station (src)')
+        ax.set_title(f'Head {h}')
+
+    # remove unused axes
+    for idx in range(num_heads, rows * cols):
+        r, c = divmod(idx, cols)
+        fig.delaxes(axes[r][c])
 
     plt.tight_layout()
     plt.savefig(filename, dpi=300)
+    plt.close(fig)
     print(f"Saved target-only attention heatmaps for {num_heads} heads to {filename}")
-
-
-
-
 
 
 if __name__ == "__main__":
