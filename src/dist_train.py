@@ -522,7 +522,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     # Concatenate along the batch dimension.
     all_preds = torch.cat(all_preds, dim=0)  # Expected shape: (total_samples, #targets, output_steps)
     all_labels = torch.cat(all_labels, dim=0)  # Same shape
-
+    
     # Compute overall NSE on original scale.
     preds_flat = all_preds.reshape(-1)
     labels_flat = all_labels.reshape(-1)
@@ -532,6 +532,13 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
 
     print(f"Test Loss: {avg_loss:.4f}, Overall NSE (without stitching): {nse_overall:.4f}")
 
+    # plot hourly nse
+    plot_horizon_nse(
+        all_preds,                         # still shape (N, targets, 12)
+        all_labels,
+        save_fig = checkpoint_path.replace(".pt", "_horizon_nse.png"),
+        save_data= checkpoint_path.replace(".pt", "_horizon_nse.csv"),
+    )
     # --- Stitch the sliding-window predictions into a continuous series ---
     N_samples, n_targets, O = all_preds.shape
     T_total = N_samples + O - 1
@@ -549,7 +556,17 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     pred_cont[:, valid_mask] /= count_arr[valid_mask]
     label_cont[:, valid_mask] /= count_arr[valid_mask]
 
-    # --- Compute overall metrics on the stitched series per target ---
+    # --- Overall NSE on stitched series ---
+    flat_obs  = label_cont.ravel()
+    flat_pred = pred_cont.ravel()
+
+    sse_all = np.sum((flat_obs - flat_pred)**2)
+    sst_all = np.sum((flat_obs - flat_obs.mean())**2)
+    nse_all = 1 - sse_all/sst_all if sst_all > 0 else np.nan
+
+    print(f"Overall NSE (stitched): {nse_all:.3f}")
+
+    # --- Compute metrics on the stitched series per target ---
     per_target_metrics = []   # (node_id, station_id, nse, pbias)
     low_skill = []            # same, but only for nse<0.5
 
@@ -741,6 +758,57 @@ def evaluate(model, graph, loader, target_node_indices, device):
     pbias_global = 100.0 * sum_diff / global_sum if global_sum > 0 else torch.tensor(float('nan'), device=device)
 
     return val_loss.item(), nse_global.item(), pbias_global.item()
+
+def plot_horizon_nse(all_preds, all_labels,
+                     save_fig=None,
+                     save_data=None):
+    """
+    NSE for each forecast horizon (lead-time) 1…O
+    Args
+      all_preds  : Tensor/ndarray (N_samples, n_targets, O)
+      all_labels : Tensor/ndarray (same shape)
+    """
+    # to numpy
+    if hasattr(all_preds, "cpu"):
+        p = all_preds.cpu().numpy()
+        y = all_labels.cpu().numpy()
+    else:
+        p = np.asarray(all_preds)
+        y = np.asarray(all_labels)
+
+    O = p.shape[2]                      # number of forecast hours
+    nse_per_h = []
+    for h in range(O):
+        yt = y[:, :, h].ravel()
+        yp = p[:, :, h].ravel()
+        sse = np.sum((yt - yp) ** 2)
+        sst = np.sum((yt - yt.mean()) ** 2)
+        nse_per_h.append(1 - sse / sst if sst > 0 else np.nan)
+
+    hours = np.arange(1, O + 1)
+
+    # optional CSV/TXT
+    if save_data:
+        pd.DataFrame({"hour": hours, "nse": nse_per_h}).to_csv(
+            save_data, index=False, sep="," if save_data.endswith(".csv") else "\t"
+        )
+        print(f"Saved horizon-NSE to {save_data!r}")
+
+    # plot
+    plt.figure(figsize=(5, 3.5))
+    plt.plot(hours, nse_per_h, marker="o")
+    plt.xlabel("Forecast lead (hour)")
+    plt.ylabel("NSE")
+    plt.title("NSE vs. lead-time")
+    plt.xticks(hours)                    # 1‥12
+    plt.grid(True, ls="--", lw=0.5)
+    plt.tight_layout()
+    if save_fig:
+        plt.savefig(save_fig, dpi=300)
+        print(f"Saved figure to {save_fig!r}")
+    plt.show()
+
+    return nse_per_h
 
 def extract_and_plot_catchment_attention_heads_from_tensor(
     attn, graph, target_node_indices, max_cols=4, figsize_per_plot=(4, 4), filename="catchment_attention_heads.png",
