@@ -20,6 +20,9 @@ import utils
 import pandas as pd
 import matplotlib.pyplot as plt
 import csv
+import seaborn as sns
+from models.stgcnwave import SpatioConvLayerGAT
+
 
 def init_distributed(scheduler):
     """Initialize the distributed environment and set the device accordingly."""
@@ -38,6 +41,7 @@ def init_distributed(scheduler):
     use_cuda = torch.cuda.is_available()
 
     if use_cuda:
+        print(f"Debug: local_rank={local_rank}, Available GPUs={torch.cuda.device_count()}")
         torch.cuda.set_device(local_rank)
         device = torch.device(f"cuda:{local_rank}")
     else:
@@ -140,7 +144,7 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
 
 
 
-def compute_season_boundaries_from_filename(graph_file, total_timesteps):
+def compute_season_boundaries_from_filename(graph_file, total_timesteps, args):
     """
     Parse the graph file name and compute season boundaries.
     Assumes the file name follows a pattern like:
@@ -152,7 +156,12 @@ def compute_season_boundaries_from_filename(graph_file, total_timesteps):
     """
     basename = os.path.basename(graph_file)
     # Example filename: "graph_2016_2018_months_5-9.dgl"
-    pattern = r"([A-Za-z0-9_-]+)_graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)\.dgl"
+    # pattern = r"([A-Za-z0-9_-]+)_graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)\.dgl"
+    if args.catchment_relationship:
+        pattern = r"([A-Za-z0-9_-]+)_graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)_catchment_edges\.dgl"
+    else:
+        pattern = r"([A-Za-z0-9_-]+)_graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)\.dgl"
+
     m = re.match(pattern, basename)
     if not m:
         raise ValueError("Graph file name does not match expected pattern.")
@@ -170,7 +179,7 @@ def compute_season_boundaries_from_filename(graph_file, total_timesteps):
         boundaries.append((start, end))
     return boundaries
 
-def initialize_dataloader(graph_file, params):
+def initialize_dataloader(graph_file, params, args):
     # Load the graph
     graphs = dgl.load_graphs(graph_file)[0]
     graph = graphs[0].to(device)
@@ -212,7 +221,7 @@ def initialize_dataloader(graph_file, params):
 
     # --- Compute seasonal boundaries from the graph file name ---
     total_timesteps = node_features.shape[1]
-    season_boundaries = compute_season_boundaries_from_filename(graph_file, total_timesteps)
+    season_boundaries = compute_season_boundaries_from_filename(graph_file, total_timesteps, args)
     print("Season boundaries computed:", season_boundaries)
     # --------------------------------------------------------------
 
@@ -279,7 +288,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     if rank == 0:
         print("Loading graph...")
     
-    train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max, _, _  = initialize_dataloader(graph_file, params) # graph is now standardized
+    train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max, _, _  = initialize_dataloader(graph_file, params, args) # graph is now standardized
 
     if rank == 0:
         print(f"Initializing model on device {device}...")
@@ -369,7 +378,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     return total_time, total_time_minutes, best_val_loss
 
 
-def initialize_eval_dataloader(graph_file, params):
+def initialize_eval_dataloader(graph_file, params, args):
     # Load the graph and add self-loops.
     graphs = dgl.load_graphs(graph_file)[0]
     graph = graphs[0].to(device)
@@ -377,6 +386,12 @@ def initialize_eval_dataloader(graph_file, params):
     # Get node features and discharge labels.
     node_features = graph.ndata['features']  # shape: (num_nodes, timesteps)
     discharge_labels = graph.ndata['labels']   # shape: (num_nodes, timesteps)
+    # all the node‐IDs of your targets in graph‐space
+    target_node_indices = torch.where((graph.ndata['labels'] != -1).any(dim=1))[0]
+    # now pull out the IFC IDs for exactly those nodes
+    station_ids = graph.ndata['ifc_ID'][target_node_indices].cpu().numpy()
+    # create a mapping from node‐ID to IFC ID
+    node_to_station = {node_id: station_id for node_id, station_id in zip(target_node_indices.cpu().numpy(), station_ids)}
     # Find valid target nodes.
     valid_target_mask = (discharge_labels != -1).any(dim=1)
     target_node_indices = torch.where(valid_target_mask)[0]
@@ -390,7 +405,7 @@ def initialize_eval_dataloader(graph_file, params):
     graph.ndata['labels'] = normalized_discharge
     # Compute seasonal boundaries and create sliding window datasets.
     total_timesteps = normalized_precipitation.shape[1]
-    season_boundaries = compute_season_boundaries_from_filename(graph_file, total_timesteps)
+    season_boundaries = compute_season_boundaries_from_filename(graph_file, total_timesteps, args)
     print("Season boundaries computed:", season_boundaries)
     seasonal_datasets = []
     for (start, end) in season_boundaries:
@@ -413,7 +428,19 @@ def initialize_eval_dataloader(graph_file, params):
     # Build a plain DataLoader (without DistributedSampler).
     test_loader = DataLoader(test_dataset, batch_size=params["batch_size"],
                              shuffle=False, num_workers=1, pin_memory=True)
-    return test_loader, graph, target_node_indices, discharge_min, discharge_max
+    return test_loader, graph, target_node_indices, discharge_min, discharge_max, node_to_station
+
+def investigate_low_skill_targets(low_skill, label_cont, pred_cont, threshold=0.5):
+    """Prints extra info or plots for low-skill targets."""
+    print(f"\n--- Investigating Targets with NSE < {threshold} ---")
+    for t, station_id, nse, pb in low_skill:
+        obs = label_cont[t]
+        pred = pred_cont[t]
+        mean_obs = np.mean(obs)
+        mean_pred = np.mean(pred)
+        std_obs = np.std(obs)
+        std_pred = np.std(pred)
+        print(f"Target {t} [Station ID {station_id}]: Mean(obs)={mean_obs:.2f}, Mean(pred)={mean_pred:.2f}, Std(obs)={std_obs:.2f}, Std(pred)={std_pred:.2f}, NSE={nse:.3f}, PBIAS={pb:.2f}%")
 
 def evaluate_best_model(graph_file, checkpoint_path, params, device):
     """Load the best model and evaluate on the test set (rank 0 only) on the original scale.
@@ -421,7 +448,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     """
     # 1) Initialize data and get discharge scaling parameters.
     # Modify initialize_dataloader to return discharge_min and discharge_max.
-    test_loader, graph, target_node_indices, discharge_min, discharge_max = initialize_eval_dataloader(graph_file, params)
+    test_loader, graph, target_node_indices, discharge_min, discharge_max, node_to_station = initialize_eval_dataloader(graph_file, params, args)
     
     model = STGCN_WAVE(
         c=params["hidden_channels"],
@@ -453,13 +480,24 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     total_count = 0
 
     with torch.no_grad():
-        for batch_inputs, batch_future_precip, batch_labels in test_loader: 
+        for i, (batch_inputs, batch_future_precip, batch_labels) in enumerate(test_loader): 
             batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)  # (B, n_channels, input_steps, num_nodes)
             batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device, non_blocking=True)
             batch_labels = batch_labels.to(device, non_blocking=True)  # shape: (B, output_steps, #targets)
 
             # Forward pass: predictions are on normalized scale.
-            predictions = model(batch_inputs, batch_future_precip, graph)
+            predictions, catchment_attn = model(batch_inputs, batch_future_precip, graph, return_attention=True)
+            if i == 0 and rank == 0:
+                extract_and_plot_catchment_attention_heads_from_tensor(
+                    attn=catchment_attn,
+                    graph=graph,
+                    target_node_indices=target_node_indices,  # ← pass this
+                    max_cols=4,
+                    figsize_per_plot=(4, 4),
+                    filename=checkpoint_path.replace(".pt", "_attn_heads.png"),
+                    node_to_station=node_to_station
+                )
+
             # predictions shape: (B, output_steps, all_nodes)
             # Select only target nodes and rearrange:
             predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)  # (B, #targets, output_steps)
@@ -484,7 +522,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     # Concatenate along the batch dimension.
     all_preds = torch.cat(all_preds, dim=0)  # Expected shape: (total_samples, #targets, output_steps)
     all_labels = torch.cat(all_labels, dim=0)  # Same shape
-
+    
     # Compute overall NSE on original scale.
     preds_flat = all_preds.reshape(-1)
     labels_flat = all_labels.reshape(-1)
@@ -494,6 +532,13 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
 
     print(f"Test Loss: {avg_loss:.4f}, Overall NSE (without stitching): {nse_overall:.4f}")
 
+    # plot hourly nse
+    plot_horizon_nse(
+        all_preds,                         # still shape (N, targets, 12)
+        all_labels,
+        save_fig = checkpoint_path.replace(".pt", "_horizon_nse.png"),
+        save_data= checkpoint_path.replace(".pt", "_horizon_nse.csv"),
+    )
     # --- Stitch the sliding-window predictions into a continuous series ---
     N_samples, n_targets, O = all_preds.shape
     T_total = N_samples + O - 1
@@ -511,118 +556,133 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     pred_cont[:, valid_mask] /= count_arr[valid_mask]
     label_cont[:, valid_mask] /= count_arr[valid_mask]
 
-    # --- Compute overall metrics on the stitched series per target ---
-    overall_metrics = {}
-    for t in range(n_targets):
-        obs_all = label_cont[t, :]
-        pred_all = pred_cont[t, :]
-        sse_all = np.sum((obs_all - pred_all) ** 2)
-        sst_all = np.sum((obs_all - np.mean(obs_all)) ** 2)
-        overall_nse = 1 - sse_all/sst_all if sst_all > 0 else np.nan
-        overall_r2 = np.nan if np.std(obs_all)==0 or np.std(pred_all)==0 else (np.corrcoef(obs_all, pred_all)[0, 1])**2
-        # --- Per-target NSE & PBIAS summary ---
-        per_target_metrics = []
-        low_skill = []
+    # --- Overall NSE on stitched series ---
+    flat_obs  = label_cont.ravel()
+    flat_pred = pred_cont.ravel()
 
-        # PBIAS (%)
-        pbias = 100.0 * np.sum(obs_all - pred_all) / np.sum(obs_all) if np.sum(obs_all) > 0 else np.nan
-        overall_metrics[t] = {'nse': overall_nse, 'r2': overall_r2, 'pbias': pbias}
+    sse_all = np.sum((flat_obs - flat_pred)**2)
+    sst_all = np.sum((flat_obs - flat_obs.mean())**2)
+    nse_all = 1 - sse_all/sst_all if sst_all > 0 else np.nan
 
-        per_target_metrics.append((t, overall_nse, pbias))
+    print(f"Overall NSE (stitched): {nse_all:.3f}")
 
-        if overall_nse < 0.5:           # flag low-skill nodes
-            low_skill.append((t, overall_nse, pbias))
+    # --- Compute metrics on the stitched series per target ---
+    per_target_metrics = []   # (node_id, station_id, nse, pbias)
+    low_skill = []            # same, but only for nse<0.5
 
-        # --- print table ---
-        print("\n=== Per-target NSE & PBIAS ===")
-        print("{:>6s} {:>10s} {:>10s}".format("ID", "NSE", "PBIAS%"))
-        for tid, nse, pb in per_target_metrics:
-            print("{:6d} {:10.3f} {:10.2f}".format(tid, nse, pb))
+    for idx, node_id in enumerate(target_node_indices):
+        sid    = node_to_station[int(node_id)]
+        obs    = label_cont[idx, :]
+        pred   = pred_cont[idx, :]
 
-        if low_skill:
-            print("\n>>> Targets with NSE < 0.5")
-            for tid, nse, pb in low_skill:
-                print(f"    Node {tid:3d}: NSE={nse:.3f}, PBIAS={pb:.2f}%")
-        else:
-            print("\nAll targets have NSE >= 0.5")
+        # NSE
+        sse_i = np.sum((obs - pred) ** 2)
+        sst_i = np.sum((obs - obs.mean()) ** 2)
+        nse_i = 1 - sse_i / sst_i if sst_i > 0 else np.nan
 
-        # --- optional CSV ---
-        base, _ = os.path.splitext(checkpoint_path)
-        csv_path = base + "_per_target_metrics.csv"
+        # PBIAS
+        pbias_i = 100.0 * np.sum(obs - pred) / np.sum(obs) if np.sum(obs) > 0 else np.nan
 
+        per_target_metrics.append((node_id.item(), sid, nse_i, pbias_i))
+        if nse_i < 0.5:
+            low_skill.append((node_id.item(), sid, nse_i, pbias_i))
+
+    # 3) Print per-target table
+    print("\n=== Per-target NSE & PBIAS (stitched series) ===")
+    print(f"{'Station':>10s} {'Node':>6s} {'NSE':>8s} {'PBIAS%':>8s}")
+    for node_id, sid, nse_i, pbias_i in per_target_metrics:
+        print(f"{sid:10d} {node_id:6d} {nse_i:8.3f} {pbias_i:8.2f}")
+
+    if low_skill:
+        print("\nLow-skill stations (NSE < 0.5):")
+        for node_id, sid, nse_i, pbias_i in low_skill:
+            print(f"  Station {sid}: NSE={nse_i:.3f}, PBIAS={pbias_i:.2f}%")
+    
+    # investigate_low_skill_targets(low_skill, label_cont, pred_cont)
+
+    # --- optional CSV ---
+    base, _ = os.path.splitext(checkpoint_path)
+    csv_path = base + "_per_target_metrics.csv"
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["target_id", "nse", "pbias_percent"])
+        writer.writerow(["node_id","station_id","nse","pbias_percent"])
         writer.writerows(per_target_metrics)
+    print(f"\nSaved per-target metrics to {csv_path}")
 
-        print(f"\nSaved per-target metrics to {csv_path}")
     # --- Create a scatter plot using the stitched data ---
     fig, axes = plt.subplots(3, 6, figsize=(25, 15))
     axes = axes.flatten()
-    for t in range(n_targets):
-        obs_all = label_cont[t, :]
-        pred_all = pred_cont[t, :]
-        sse_t = np.sum((obs_all - pred_all) ** 2)
-        sst_t = np.sum((obs_all - np.mean(obs_all)) ** 2)
-        stitched_nse = 1 - sse_t/sst_t if sst_t > 0 else np.nan
-        stitched_r2 = np.nan if np.std(obs_all)==0 or np.std(pred_all)==0 else (np.corrcoef(obs_all, pred_all)[0, 1])**2
-        ax = axes[t]
-        ax.scatter(obs_all, pred_all, s=4, alpha=0.8)
-        min_val = min(obs_all.min(), pred_all.min())
-        max_val = max(obs_all.max(), pred_all.max())
-        ax.plot([min_val, max_val], [min_val, max_val], 'r--', label="Ideal")
-        overall_nse = overall_metrics[t]['nse']
-        overall_r2 = overall_metrics[t]['r2']
-        ax.set_title(f"Target {t} (NSE {overall_nse:.2f}, R² {overall_r2:.2f})", fontsize=10)
-        ax.set_xlabel("Observed")
-        ax.set_ylabel("Predicted")
-        ax.legend(fontsize="small")
-    for i in range(n_targets, len(axes)):
-        fig.delaxes(axes[i])
-    plt.tight_layout()
-    plt.savefig(checkpoint_path.replace(".pt", "_scatter_stitched.png"), dpi=300)
+    for idx, (node_id, sid, _, _) in enumerate(per_target_metrics):
+        obs    = label_cont[idx, :]
+        pred   = pred_cont[idx, :]
+        # recompute for title
+        sse_i = np.sum((obs - pred) ** 2)
+        sst_i = np.sum((obs - obs.mean()) ** 2)
+        nse_i = 1 - sse_i / sst_i if sst_i > 0 else np.nan
+        r2_i  = (np.corrcoef(obs, pred)[0,1]**2
+                 if np.std(obs)>0 and np.std(pred)>0 else np.nan)
 
-    # --- Create seasonal time series plots ---
-    test_seasons = params["test_seasons"]  # e.g. 2 years of test data
-    season_length = T_total // test_seasons  # evenly split the stitched series
-    first_test_year = params["year_end"] - test_seasons + 1
+        ax = axes[idx]
+        ax.scatter(obs, pred, s=4, alpha=0.8)
+        mn, mx = min(obs.min(), pred.min()), max(obs.max(), pred.max())
+        ax.plot([mn, mx], [mn, mx], 'r--', label="Ideal")
+        ax.set_title(f"Station {sid}\nNSE {nse_i:.2f}, R² {r2_i:.2f}", fontsize=10)
+        ax.set_xlabel("Obs")
+        ax.set_ylabel("Pred")
+        ax.legend(fontsize="small")
+
+    # remove unused subplots
+    for j in range(n_targets, len(axes)):
+        fig.delaxes(axes[j])
+
+    plt.tight_layout()
+    plt.savefig(csv_path.replace("_per_target_metrics.csv", "_scatter_stitched.png"), dpi=300)
+
+    # 6) Seasonal time-series: one panel per station
+    test_seasons = params["test_seasons"]
+    season_length = T_total // test_seasons
+    first_year = params["year_end"] - test_seasons + 1
+
     for season_idx in range(test_seasons):
-        start_idx = season_idx * season_length
-        end_idx = T_total if season_idx == test_seasons - 1 else (season_idx + 1) * season_length
-        hours_in_season = end_idx - start_idx
-        current_year = first_test_year + season_idx
-        season_start_dt = pd.to_datetime(f"{current_year}-{int(params['month_start']):02d}-01 00:00:00")
-        time_axis = pd.date_range(start=season_start_dt, periods=hours_in_season, freq="h")
-        
+        start = season_idx * season_length
+        end   = T_total if season_idx == test_seasons - 1 else (season_idx+1)*season_length
+        hours = end - start
+        year  = first_year + season_idx
+        start_dt = pd.to_datetime(f"{year}-{int(params['month_start']):02d}-01")
+        times = pd.date_range(start=start_dt, periods=hours, freq="h")
+
         fig, axes = plt.subplots(3, 6, figsize=(25, 15), sharex=True)
         axes = axes.flatten()
-        for t in range(n_targets):
-            obs_season = label_cont[t, start_idx:end_idx]
-            pred_season = pred_cont[t, start_idx:end_idx]
-            sse_season = np.sum((obs_season - pred_season)**2)
-            sst_season = np.sum((obs_season - np.mean(obs_season))**2)
-            season_nse = 1 - sse_season/sst_season if sst_season > 0 else np.nan
-            season_r2 = np.nan if np.std(obs_season)==0 or np.std(pred_season)==0 else (np.corrcoef(obs_season, pred_season)[0,1])**2
-            overall_nse = overall_metrics[t]['nse']
-            overall_r2 = overall_metrics[t]['r2']
-            ax = axes[t]
-            ax.plot(time_axis, obs_season, label="Observed", color="blue")
-            ax.plot(time_axis, pred_season, label="Predicted", color="green", linestyle="--")
-            ax.set_title(f"Target {t}\nOverall: NSE {overall_nse:.2f}, R² {overall_r2:.2f}\nSeason: NSE {season_nse:.2f}, R² {season_r2:.2f}", fontsize=10)
-            ax.set_xlabel("Time (Hourly)")
+
+        for idx, (_, sid, _, _) in enumerate(per_target_metrics):
+            obs_season = label_cont[idx, start:end]
+            pred_season= pred_cont[idx, start:end]
+            # seasonal NSE/R²
+            sse_s = np.sum((obs_season - pred_season)**2)
+            sst_s = np.sum((obs_season - obs_season.mean())**2)
+            nse_s = 1 - sse_s/sst_s if sst_s>0 else np.nan
+            r2_s  = (np.corrcoef(obs_season, pred_season)[0,1]**2
+                     if np.std(obs_season)>0 and np.std(pred_season)>0 else np.nan)
+
+            ax = axes[idx]
+            ax.plot(times, obs_season, label="Obs", color="blue")
+            ax.plot(times, pred_season, label="Pred", linestyle="--", color="green")
+            ax.set_title(f"Station {sid}\nSeason NSE {nse_s:.2f}, R² {r2_s:.2f}", fontsize=10)
+            ax.set_xlabel("Time")
             ax.set_ylabel("Discharge")
             ax.legend(fontsize="small")
-            ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%m/%d/%Y'))
-            ax.tick_params(axis="x", rotation=45)
-        for i in range(n_targets, len(axes)):
-            fig.delaxes(axes[i])
+            ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%m/%d'))
+
+        for j in range(n_targets, len(axes)):
+            fig.delaxes(axes[j])
+
         plt.tight_layout()
-        plt.savefig(checkpoint_path.replace(".pt", f"_timeseries_test_{current_year}_stitched.png"), dpi=300)
-        print(f"Saved time series plot for test season {current_year} from {time_axis[0]} to {time_axis[-1]}")
+        fname = csv_path.replace("_per_target_metrics.csv",
+                                 f"_timeseries_test_{year}_stitched.png")
+        plt.savefig(fname, dpi=300)
+        print(f"Saved seasonal plot for {year}: {fname}")
 
     return avg_loss, nse_overall.item()
-
-
 
 def evaluate(model, graph, loader, target_node_indices, device):
     model.eval()
@@ -699,50 +759,223 @@ def evaluate(model, graph, loader, target_node_indices, device):
 
     return val_loss.item(), nse_global.item(), pbias_global.item()
 
+def plot_horizon_nse(all_preds, all_labels,
+                     save_fig=None,
+                     save_data=None):
+    """
+    NSE for each forecast horizon (lead-time) 1…O
+    Args
+      all_preds  : Tensor/ndarray (N_samples, n_targets, O)
+      all_labels : Tensor/ndarray (same shape)
+    """
+    # to numpy
+    if hasattr(all_preds, "cpu"):
+        p = all_preds.cpu().numpy()
+        y = all_labels.cpu().numpy()
+    else:
+        p = np.asarray(all_preds)
+        y = np.asarray(all_labels)
+
+    O = p.shape[2]                      # number of forecast hours
+    nse_per_h = []
+    for h in range(O):
+        yt = y[:, :, h].ravel()
+        yp = p[:, :, h].ravel()
+        sse = np.sum((yt - yp) ** 2)
+        sst = np.sum((yt - yt.mean()) ** 2)
+        nse_per_h.append(1 - sse / sst if sst > 0 else np.nan)
+
+    hours = np.arange(1, O + 1)
+
+    # optional CSV/TXT
+    if save_data:
+        pd.DataFrame({"hour": hours, "nse": nse_per_h}).to_csv(
+            save_data, index=False, sep="," if save_data.endswith(".csv") else "\t"
+        )
+        print(f"Saved horizon-NSE to {save_data!r}")
+
+    # plot
+    plt.figure(figsize=(5, 3.5))
+    plt.plot(hours, nse_per_h, marker="o")
+    plt.xlabel("Forecast lead (hour)")
+    plt.ylabel("NSE")
+    plt.title("NSE vs. lead-time")
+    plt.xticks(hours)                    # 1‥12
+    plt.grid(True, ls="--", lw=0.5)
+    plt.tight_layout()
+    if save_fig:
+        plt.savefig(save_fig, dpi=300)
+        print(f"Saved figure to {save_fig!r}")
+    plt.show()
+
+    return nse_per_h
+
+def extract_and_plot_catchment_attention_heads_from_tensor(
+    attn, graph, target_node_indices, max_cols=4, figsize_per_plot=(4, 4), filename="catchment_attention_heads.png",
+    node_to_station=None,  # Optional mapping for station IDs
+    ):
+    """
+    Visualize catchment attention heads only among target nodes.
+
+    Args:
+        attn (Tensor): shape (T, E, H) or (E, H)
+        graph (DGLGraph): full graph with .edata["edge_type"]
+        target_node_indices (Tensor): 1D tensor of target node IDs
+    """
+    # Step 1: reduce attention to shape (E, H)
+    attn_np = attn.cpu().numpy()
+    if attn_np.ndim == 3:
+        attn_np = attn_np[0]
+    
+    # Step 2: extract catchment edges
+    catch_mask = (graph.edata['edge_type'] == 1)
+    g_catch = dgl.edge_subgraph(graph, catch_mask, relabel_nodes=False)
+    eids = g_catch.edata[dgl.EID]
+    src, dst = graph.find_edges(eids)
+    src, dst = src.cpu().numpy(), dst.cpu().numpy()
+
+    # Map target nodes to matrix indices
+    target_nodes = target_node_indices.cpu().numpy()
+    node_to_idx = {nid: i for i, nid in enumerate(target_nodes)}
+    num_targets = len(target_nodes)
+    num_heads = attn_np.shape[1]
+
+    # Build labels for axes
+    if node_to_station:
+        station_labels = [str(node_to_station[int(nid)]) for nid in target_nodes]
+    else:
+        station_labels = [str(nid) for nid in target_nodes]
+
+    # Layout
+    cols = min(num_heads, max_cols)
+    rows = int(np.ceil(num_heads / cols))
+    fig, axes = plt.subplots(rows, cols,
+                             figsize=(cols * figsize_per_plot[0], rows * figsize_per_plot[1]),
+                             squeeze=False)
+
+    # Plot each attention head
+    for h in range(num_heads):
+        # build adjacency of attention scores
+        A = np.zeros((num_targets, num_targets), dtype=float)
+        scores = attn_np[:, h]
+        for u, v, w in zip(src, dst, scores):
+            if u in node_to_idx and v in node_to_idx:
+                ui = node_to_idx[u]
+                vi = node_to_idx[v]
+                A[ui, vi] = float(w)
+
+        r, c = divmod(h, cols)
+        ax = axes[r][c]
+        sns.heatmap(
+            A,
+            ax=ax,
+            square=True,
+            cmap='viridis',
+            vmax=A.max(),
+            cbar_kws={'label': f'Head {h}'},
+            xticklabels=False,
+            yticklabels=False
+        )
+        # set customized tick labels
+        centers = np.arange(num_targets) + 0.5
+        ax.set_xticks(centers)
+        ax.set_yticks(centers)
+
+        ax.set_xticklabels(station_labels, rotation=90, fontsize='small')
+        ax.set_yticklabels(station_labels, rotation=0, fontsize='small')
+
+        ax.set_xlim(0, num_targets)
+        ax.set_ylim(num_targets, 0)
+
+        ax.set_xlabel('Target station (dst)')
+        ax.set_ylabel('Target station (src)')
+        ax.set_title(f'Head {h}')
+
+    # remove unused axes
+    for idx in range(num_heads, rows * cols):
+        r, c = divmod(idx, cols)
+        fig.delaxes(axes[r][c])
+
+    plt.tight_layout()
+    plt.savefig(filename, dpi=300)
+    plt.close(fig)
+    print(f"Saved target-only attention heatmaps for {num_heads} heads to {filename}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--graph_dir", type=str, help="Path to the graph file") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/data/cedar-river-basin/graph-without-catchment-relationship
+    parser.add_argument("--checkpoint_dir", type=str, help="Path to save the checkpoint") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/checkpoints_without-catchment-relationship
     parser.add_argument("--scheduler", type=str, required=True, choices=["slurm", "pbs"])
     parser.add_argument("--mode", type=str, required=True, choices=["train", "evaluate"])
     parser.add_argument("--checkpoint", type=str, required=False, help="Path to checkpoint (required for evaluation)")
+    parser.add_argument("--catchment_relationship", action="store_true", help="Use catchment relationship in the graph")
+    # new flags for your hyper‑parameters:
+    parser.add_argument("--epochs",             type=int,   default=30)
+    parser.add_argument("--batch_size",         type=int,   default=8)
+    parser.add_argument("--learning_rate",      type=float, default=0.001)
+    parser.add_argument("--input_steps",        type=int,   default=72)
+    parser.add_argument("--output_steps",       type=int,   default=12)
+    parser.add_argument("--control_str",        type=str,   default="TTSS")
+    parser.add_argument("--optimizer",          type=str,   default="adamw")
+    parser.add_argument("--lr_weight_decay",    type=float, default=1e-4)
+    parser.add_argument("--lr_scheduler_patience", type=int, default=5)
+    parser.add_argument("--lr_scheduler_factor",  type=float, default=0.5)
+    parser.add_argument("--rmsprop_step_size",  type=float, default=0.5)
+    parser.add_argument("--rmsprop_gamma",      type=float, default=0.7)
+    parser.add_argument("--hidden_channels",    type=int,   nargs="+", default=[2,16,32,32,16,32])
+    parser.add_argument("--train_seasons",      type=int,   default=4)
+    parser.add_argument("--val_seasons",        type=int,   default=1)
+    parser.add_argument("--test_seasons",       type=int,   default=2)
+    parser.add_argument("--criterion",          type=str,   default="mse")
+    parser.add_argument("--year_start",         type=int,   default=2012)
+    parser.add_argument("--year_end",           type=int,   default=2018)
+    parser.add_argument("--month_start",        type=int,   default=5)
+    parser.add_argument("--month_end",          type=int,   default=9)
+    parser.add_argument("--num_heads",          type=int,   default=4)
+    parser.add_argument("--basin_name",         type=str,   default="cedar-river-basin")
     args = parser.parse_args()
 
-    # Define hyperparameters dictionary
+    # build your params dict from args:
     params = {
-        "epochs": 30,
-        "batch_size": 8,
-        "learning_rate": 0.001,
-        "input_steps": 72,
-        "output_steps": 12,
-        "control_str": "TTSS",
-        "optimizer": "adamw",
-        "lr_weight_decay": 1e-4,
-        "lr_scheduler_patience": 5,
-        "lr_scheduler_factor": 0.5,
-        "rmsprop_step_size": 0.5,
-        "rmsprop_gamma": 0.7,
-        "hidden_channels": [2, 16, 32, 32, 16, 32],
-        "train_seasons": 4,
-        "val_seasons": 1,
-        "test_seasons": 2,
-        "criterion": "mse",
-        "year_start": 2012,
-        "year_end": 2018,
-        "month_start": 5,
-        "month_end": 9,
-        "num_heads": 4,
-        "basin_name": 'cedar-river-basin'
+      "epochs":            args.epochs,
+      "batch_size":        args.batch_size,
+      "learning_rate":     args.learning_rate,
+      "input_steps":       args.input_steps,
+      "output_steps":      args.output_steps,
+      "control_str":       args.control_str,
+      "optimizer":         args.optimizer,
+      "lr_weight_decay":   args.lr_weight_decay,
+      "lr_scheduler_patience": args.lr_scheduler_patience,
+      "lr_scheduler_factor":  args.lr_scheduler_factor,
+      "rmsprop_step_size": args.rmsprop_step_size,
+      "rmsprop_gamma":     args.rmsprop_gamma,
+      "hidden_channels":   args.hidden_channels,
+      "train_seasons":     args.train_seasons,
+      "val_seasons":       args.val_seasons,
+      "test_seasons":      args.test_seasons,
+      "criterion":         args.criterion,
+      "year_start":        args.year_start,
+      "year_end":          args.year_end,
+      "month_start":       args.month_start,
+      "month_end":         args.month_end,
+      "num_heads":         args.num_heads,
+      "basin_name":        args.basin_name,
     }
     
     rank, world_size, device, local_rank = init_distributed(args.scheduler)
-    graph_file = f"data/{params['basin_name']}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
+    if args.catchment_relationship:
+        graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}_catchment_edges.dgl"
+    else:
+        graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
 
     # Set random seed for reproducibility
     utils.set_seed(42)
     
     if args.mode == "train":
-        checkpoint_path = f"checkpoints/{params['basin_name']}_stgcnwave_heads{params['num_heads']}_epoch{params['epochs']}_lr{params['learning_rate']}_patience{params['lr_scheduler_patience']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}_y{params['year_start']}_{params['year_end']}_m{params['month_start']}-{params['month_end']}.pt"
+        # create checkpoint directory if it doesn't exist
+        os.makedirs(args.checkpoint_dir, exist_ok=True)
+        checkpoint_path = f"{args.checkpoint_dir}/{params['basin_name']}_stgcnwave_heads{params['num_heads']}_epoch{params['epochs']}_lr{params['learning_rate']}_patience{params['lr_scheduler_patience']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}_y{params['year_start']}_{params['year_end']}_m{params['month_start']}-{params['month_end']}.pt"
         print(f"Training model")
         total_time, total_time_minutes, best_val_loss = train_stgcn(graph_file, checkpoint_path, args, params, device=device, rank=rank, world_size=world_size, local_rank=local_rank)
         print(f"Evaluating model at {checkpoint_path}")
