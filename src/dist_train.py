@@ -7,7 +7,7 @@ import argparse
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from tqdm import tqdm
-from models.stgcnwave import STGCN_WAVE
+from models.hydronet import HydroNet
 from torch.utils.data import DataLoader, DistributedSampler, Sampler, random_split
 import os
 import math
@@ -21,7 +21,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import csv
 import seaborn as sns
-from models.stgcnwave import SpatioConvLayerGAT
+from models.hydronet import SpatioConvLayerGAT
 
 
 def init_distributed(scheduler):
@@ -293,7 +293,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     if rank == 0:
         print(f"Initializing model on device {device}...")
 
-    model = STGCN_WAVE(
+    model = HydroNet(
         c=params["hidden_channels"],
         bw_size=params["input_steps"],
         fw_size=params["output_steps"],
@@ -450,7 +450,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     # Modify initialize_dataloader to return discharge_min and discharge_max.
     test_loader, graph, target_node_indices, discharge_min, discharge_max, node_to_station = initialize_eval_dataloader(graph_file, params, args)
     
-    model = STGCN_WAVE(
+    model = HydroNet(
         c=params["hidden_channels"],
         bw_size=params["input_steps"],
         fw_size=params["output_steps"],
