@@ -9,6 +9,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from tqdm import tqdm
 from models.hydronet import HydroNet
 from models.baselines.stgcnwave import STGCN_WAVE
+from models.baselines.tgcn import TGCN
 from torch.utils.data import DataLoader, DistributedSampler, Sampler, random_split
 import os
 import math
@@ -158,6 +159,12 @@ def build_model(name, params, device):
             fw_size=params["output_steps"],
             device=device,
             control_str="TST"  # strictly TST
+        ).to(device)
+    elif name == "tgcn":
+        return TGCN(
+            in_feats=2,
+            hidden_size=params["tgcn_hidden_size"],
+            output_steps=params["output_steps"]
         ).to(device)
     else:
         raise ValueError(f"Unknown model {name}")
@@ -942,10 +949,16 @@ if __name__ == "__main__":
     parser.add_argument("--mode", type=str, required=True, choices=["train", "evaluate"])
     parser.add_argument("--checkpoint", type=str, required=False, help="Path to checkpoint (required for evaluation)")
     parser.add_argument("--catchment_relationship", action="store_true", help="Use catchment relationship in the graph")
-    parser.add_argument("--model", choices=["hydronet","stgcnwave"], default="hydronet", help="Which architecture to run (baseline vs. HydroNet)")
+    parser.add_argument("--model", choices=["hydronet","stgcnwave", "tgcn"], default="hydronet", help="Which architecture to run (baseline vs. HydroNet)")
     # new flags for your hyper‑parameters:
     parser.add_argument("--epochs",             type=int,   default=30)
     parser.add_argument("--batch_size",         type=int,   default=8)
+    parser.add_argument(
+        "--tgcn_hidden_size", 
+        type=int, 
+        default=32, 
+        help="hidden size for the TGCN baseline"
+    )
     parser.add_argument("--learning_rate",      type=float, default=0.001)
     parser.add_argument("--input_steps",        type=int,   default=72)
     parser.add_argument("--output_steps",       type=int,   default=12)
@@ -971,30 +984,31 @@ if __name__ == "__main__":
 
     # build your params dict from args:
     params = {
-      "model":            args.model,
-      "epochs":            args.epochs,
-      "batch_size":        args.batch_size,
-      "learning_rate":     args.learning_rate,
-      "input_steps":       args.input_steps,
-      "output_steps":      args.output_steps,
-      "control_str":       args.control_str,
-      "optimizer":         args.optimizer,
-      "lr_weight_decay":   args.lr_weight_decay,
-      "lr_scheduler_patience": args.lr_scheduler_patience,
-      "lr_scheduler_factor":  args.lr_scheduler_factor,
-      "rmsprop_step_size": args.rmsprop_step_size,
-      "rmsprop_gamma":     args.rmsprop_gamma,
-      "hidden_channels":   args.hidden_channels,
-      "train_seasons":     args.train_seasons,
-      "val_seasons":       args.val_seasons,
-      "test_seasons":      args.test_seasons,
-      "criterion":         args.criterion,
-      "year_start":        args.year_start,
-      "year_end":          args.year_end,
-      "month_start":       args.month_start,
-      "month_end":         args.month_end,
-      "num_heads":         args.num_heads,
-      "basin_name":        args.basin_name,
+        "model":            args.model,
+        "epochs":            args.epochs,
+        "batch_size":        args.batch_size,
+        "learning_rate":     args.learning_rate,
+        "input_steps":       args.input_steps,
+        "output_steps":      args.output_steps,
+        "control_str":       args.control_str,
+        "optimizer":         args.optimizer,
+        "lr_weight_decay":   args.lr_weight_decay,
+        "lr_scheduler_patience": args.lr_scheduler_patience,
+        "lr_scheduler_factor":  args.lr_scheduler_factor,
+        "rmsprop_step_size": args.rmsprop_step_size,
+        "rmsprop_gamma":     args.rmsprop_gamma,
+        "hidden_channels":   args.hidden_channels,
+        "train_seasons":     args.train_seasons,
+        "val_seasons":       args.val_seasons,
+        "test_seasons":      args.test_seasons,
+        "criterion":         args.criterion,
+        "year_start":        args.year_start,
+        "year_end":          args.year_end,
+        "month_start":       args.month_start,
+        "month_end":         args.month_end,
+        "num_heads":         args.num_heads,
+        "basin_name":        args.basin_name,
+        "tgcn_hidden_size":  args.tgcn_hidden_size
     }
     
     rank, world_size, device, local_rank = init_distributed(args.scheduler)
