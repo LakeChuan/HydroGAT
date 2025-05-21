@@ -11,6 +11,7 @@ from models.hydronet import HydroNet
 from models.baselines.stgcnwave import STGCN_WAVE
 from models.baselines.tgcn import TGCN
 from models.baselines.tgcnhetero import TGCN_Hetero
+from models.baselines.tgcnheterott import TGCN_Hetero_TT
 from models.baselines.rgcn import RecurrentGCN
 from models.baselines.dcrnn import DCRNN
 from models.baselines.graphwavenet import GraphWaveNet
@@ -188,6 +189,25 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             graph=g,
             target_nodes=target_node_indices            
         ).to(device)
+    elif name == "tgcn-hetero-tt":
+        n_flow  = g.number_of_edges('flow')
+        n_catch = g.number_of_edges('catchment')
+        # convert target node to tensor if not already
+        if isinstance(target_node_indices, list):
+            target_node_indices = torch.tensor(target_node_indices)
+        elif isinstance(target_node_indices, np.ndarray):
+            target_node_indices = torch.from_numpy(target_node_indices)
+        return TGCN_Hetero_TT(
+            in_feats=2,
+            hidden_size=params["tgcn_hidden_size"],
+            output_steps=params["output_steps"],
+            s_heads=params["spatial_heads"],
+            t_heads=params["temporal_heads"],
+            n_flow_edges=n_flow,
+            n_catch_edges=n_catch,
+            graph=g,
+            target_nodes=target_node_indices            
+        ).to(device)
     elif name == "rgcn":
         return RecurrentGCN(
             C_in=2,
@@ -306,6 +326,8 @@ def initialize_dataloader(graph_file, params, args):
         print(f"Graph info: {graph}") 
     if args.catchment_relationship and "edge_type" in graph.edata and params["model"] == "tgcn-hetero":
         graph = utils.convert_to_hetero(graph, rank)
+        print("flow travel times:", graph.edges['flow'].data['travel_time'])
+        print("catchment travel times:", graph.edges['catchment'].data['travel_time'])
     else:
         graph = dgl.add_self_loop(graph)
         if rank == 0:
@@ -486,7 +508,9 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
-
+        # Reset hidden states for TGCN-Hetero-TT
+        if params["model"] == "tgcn-hetero-tt":
+            model.module.reset_hidden()
         # Validate model
         val_loss, val_nse, val_pbias = evaluate(model, graph, val_loader, target_node_indices, device)
 
@@ -594,6 +618,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     new_state_dict = {k.replace("module.", ""): v for k, v in checkpoint.items()}
     model.load_state_dict(new_state_dict, strict=False)
     model.eval()
+    if params["model"] == "tgcn-hetero-tt":
+        model.reset_hidden() # reset hidden states for TGCN-Hetero-TT
 
     # 3) Choose loss criterion (MSE or MAE) -- we'll compute metrics on the original scale.
     if params["criterion"].lower() == "mse":
@@ -692,6 +718,14 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         save_fig  = checkpoint_path.replace(".pt", "_horizon_nse.png"),
         save_data = checkpoint_path.replace(".pt", "_horizon_nse.csv"),
     )
+    station_labels = [ str(node_to_station[int(nid)]) for nid in target_node_indices.cpu().numpy() ]
+    # plot horizon per target nse
+    plot_horizon_nse_per_target(
+        all_preds, all_labels, station_labels,
+        save_fig  = checkpoint_path.replace(".pt", "_horizon_per_target_nse.png"),
+        save_data = checkpoint_path.replace(".pt", "_horizon_per_target_nse.csv"),
+    )
+
     # --- Stitch the sliding-window predictions into a continuous series ---
     N_samples, n_targets, O = all_preds.shape
     T_total = N_samples + O - 1
@@ -927,6 +961,67 @@ def evaluate(model, graph, loader, target_node_indices, device):
 
     return val_loss.item(), nse_global.item(), pbias_global.item()
 
+def plot_horizon_nse_per_target(all_preds, all_labels, station_labels,
+                                save_fig=None, save_data=None):
+    """
+    Plot NSE vs. lead hour for each target station on a single figure.
+
+    Args:
+      all_preds      : Tensor/ndarray, shape (N_samples, n_targets, O)
+      all_labels     : Tensor/ndarray, same shape
+      station_labels : list of str, length n_targets
+      save_fig       : path, if provided will save the figure
+      save_data      : path, if provided will dump a CSV of NSEs
+    """
+    # to numpy arrays
+    p = all_preds.cpu().numpy() if hasattr(all_preds, "cpu") else np.asarray(all_preds)
+    y = all_labels.cpu().numpy() if hasattr(all_labels, "cpu") else np.asarray(all_labels)
+
+    N, n_targets, O = p.shape
+    hours = np.arange(1, O+1)
+
+    # compute per-target, per-horizon NSE
+    nse = np.zeros((n_targets, O), dtype=float)
+    for t in range(n_targets):
+        for h in range(O):
+            yt = y[:, t, h].ravel()
+            yp = p[:, t, h].ravel()
+            sse = np.sum((yt - yp) ** 2)
+            sst = np.sum((yt - yt.mean()) ** 2)
+            nse[t, h] = 1 - sse/sst if sst > 0 else np.nan
+
+    # optionally save data
+    if save_data:
+        import pandas as pd
+        df = pd.DataFrame(nse.T, index=hours, columns=station_labels)
+        df.index.name = "hour"
+        df.to_csv(save_data)
+        print(f"Saved per-target horizon-NSE to {save_data!r}")
+
+    # plot
+    plt.figure(figsize=(8,6))
+    markers = ['o','s','^','D','v','<','>', 'P','X','*']  # cycle through
+    linestyles = ['-','--','-.',':']
+    for t, label in enumerate(station_labels):
+        m = markers[t % len(markers)]
+        ls = linestyles[t % len(linestyles)]
+        plt.plot(hours, nse[t], marker=m, linestyle=ls, label=label)
+
+    plt.xlabel("Forecast lead (hour)")
+    plt.ylabel("NSE")
+    plt.title("Per‐target NSE vs. lead-time")
+    plt.xticks(hours)
+    plt.grid(True, ls="--", lw=0.5)
+    plt.legend(title="Station ID", bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.tight_layout()
+
+    if save_fig:
+        plt.savefig(save_fig, dpi=300, bbox_inches='tight')
+        print(f"Saved figure to {save_fig!r}")
+
+    plt.show()
+    return nse
+
 def plot_horizon_nse(all_preds, all_labels,
                      save_fig=None,
                      save_data=None):
@@ -1080,7 +1175,7 @@ if __name__ == "__main__":
     parser.add_argument("--catchment_relationship", action="store_true", help="Use catchment relationship in the graph")
     parser.add_argument("--target_only",      action="store_true", help="Use the carved target‐nodes‐only graph")
     parser.add_argument("--use_distance",     action="store_true", help="Use distance as edge type")
-    parser.add_argument("--model", choices=["hydronet","gcrnn","stgcn","stgcnwave", "tgcn", "tgcn-hetero", "rgcn", "dcrnn", "graphwavenet", "hydrotransformer"], default="hydronet", help="Which architecture to run (baseline vs. HydroNet)")
+    parser.add_argument("--model", choices=["hydronet","gcrnn","stgcn","stgcnwave", "tgcn", "tgcn-hetero", "tgcn-hetero-tt", "rgcn", "dcrnn", "graphwavenet", "hydrotransformer"], default="hydronet", help="Which architecture to run (baseline vs. HydroNet)")
     # new flags for your hyper‑parameters:
     parser.add_argument("--epochs",             type=int,   default=30)
     parser.add_argument("--batch_size",         type=int,   default=8)
@@ -1116,7 +1211,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     # for model rgcn use: lr 0.001 and L1 loss and rmsprop
-    if args.model == "tgcn-hetero":
+    if args.model == "tgcn-hetero" or args.model == "tgcn-heterott":
         args.learning_rate = 0.01
         # args.scheduler = "cosine"
         # args.lr_scheduler_patience = 2
