@@ -202,7 +202,7 @@ def initialize_dataloader(graph_file, params, args):
     # discharge_labels = graph.ndata['labels']
 
     # Apply min-max normalization separately to features and labels
-    normalized_precipitation, precip_min, precip_max = utils.min_max_normalize(node_features, log_transform=True, replace_neg_with_zero=True)
+    normalized_precipitation, precip_min, precip_max = utils.min_max_normalize(node_features, log_transform=True, replace_neg_with_zero=True) # replace_neg_with_zero is only used to be safe in case of edge cases. But normally the data does not have any neg values at this point.
     normalized_discharge, discharge_min, discharge_max = utils.min_max_normalize(discharge_labels, log_transform=True, replace_neg_with_zero=True)
 
     # Overwrite the original data with normalized values
