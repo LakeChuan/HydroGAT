@@ -14,9 +14,11 @@ from models.baselines.tgcnhetero import TGCN_Hetero
 from models.baselines.rgcn import RecurrentGCN
 from models.baselines.dcrnn import DCRNN
 from models.baselines.graphwavenet import GraphWaveNet
+from models.baselines.gcrnn import GCRNN
 from models.baselines.stgcn import STGCN
 from models.baselines.hydrotransformer import HydroTransformer
 from torch.utils.data import DataLoader, DistributedSampler, Sampler, random_split
+from torch.optim.lr_scheduler import CosineAnnealingLR
 import os
 import math
 from torch.utils.data import Subset
@@ -148,7 +150,7 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
 
         return past_inputs, future_precip, labels  # Shapes: (input_steps, num_nodes, 2), (output_steps, num_nodes, 1), (output_steps, num_target_nodes)
 
-def build_model(name, params, device, g):
+def build_model(name, params, device, g, use_distance=False, target_node_indices=None):
     if name == "hydronet":
         return HydroNet(
             c=params["hidden_channels"],
@@ -170,6 +172,11 @@ def build_model(name, params, device, g):
     elif name == "tgcn-hetero":
         n_flow  = g.number_of_edges('flow')
         n_catch = g.number_of_edges('catchment')
+        # convert target node to tensor if not already
+        if isinstance(target_node_indices, list):
+            target_node_indices = torch.tensor(target_node_indices)
+        elif isinstance(target_node_indices, np.ndarray):
+            target_node_indices = torch.from_numpy(target_node_indices)
         return TGCN_Hetero(
             in_feats=2,
             hidden_size=params["tgcn_hidden_size"],
@@ -178,7 +185,8 @@ def build_model(name, params, device, g):
             t_heads=params["temporal_heads"],
             n_flow_edges=n_flow,
             n_catch_edges=n_catch,
-            graph=g            
+            graph=g,
+            target_nodes=target_node_indices            
         ).to(device)
     elif name == "rgcn":
         return RecurrentGCN(
@@ -208,6 +216,16 @@ def build_model(name, params, device, g):
             layers=6,
             device=device
         ).to(device)
+    elif name == "gcrnn":
+        return GCRNN(
+            C_in=2,
+            T_past=params["input_steps"],
+            T_future=params["output_steps"],
+            hidden_dim=32,
+            K=2,
+            lstm_layers=4,
+            device=device
+        ).to(device)
     elif name == "hydrotransformer":
         return HydroTransformer(
             in_feats     = 2,
@@ -220,12 +238,14 @@ def build_model(name, params, device, g):
             dropout      = params.get("dropout", 0.1),
         ).to(device)
     elif name == "tgcn":
+        print(f"Using TGCN with distance: {use_distance}")
         return TGCN(
             in_feats=2,
             hidden_size=params["tgcn_hidden_size"],
             output_steps=params["output_steps"],
             s_heads=params["spatial_heads"],
-            t_heads=params["temporal_heads"]      
+            t_heads=params["temporal_heads"],
+            use_distance=use_distance      
         ).to(device)
     elif name == "stgcn":
         return STGCN(
@@ -280,6 +300,10 @@ def initialize_dataloader(graph_file, params, args):
     # Load the graph
     graphs = dgl.load_graphs(graph_file)[0]
     graph = graphs[0].to(device)
+    # print graph
+    if rank == 0:
+        print(f"Graph loaded: {graph_file}")
+        print(f"Graph info: {graph}") 
     if args.catchment_relationship and "edge_type" in graph.edata and params["model"] == "tgcn-hetero":
         graph = utils.convert_to_hetero(graph, rank)
     else:
@@ -393,7 +417,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     if rank == 0:
         print(f"Initializing model on device {device}...")
 
-    model = build_model(params["model"], params, device, graph)
+    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices)
 
     model = DDP(model, device_ids=[local_rank] if torch.cuda.is_available() else None, find_unused_parameters=True)
 
@@ -407,7 +431,15 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
         optimizer = optim.RMSprop(model.parameters(), lr=params["learning_rate"], alpha=params["rmsprop_step_size"], eps=params["rmsprop_gamma"])
     else:
         raise ValueError(f"Unsupported optimizer: {params['optimizer']}")
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=params["lr_scheduler_factor"], patience=params["lr_scheduler_patience"], verbose=True)
+    
+    if params["scheduler"].lower() == "cosine":
+        scheduler = CosineAnnealingLR(optimizer, T_max=params["epochs"], eta_min=0.0)
+    elif params["scheduler"].lower() == "plateau":
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=params["lr_scheduler_factor"], patience=params["lr_scheduler_patience"], verbose=True)
+    else:
+        raise ValueError(f"Unsupported scheduler: {params['scheduler']}")
+
+
     if params["criterion"].lower() == "mse":
         criterion = nn.MSELoss()
     elif params["criterion"].lower() == "mae":
@@ -464,7 +496,10 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             torch.save(model.module.state_dict(), checkpoint_path)
             print(f"Rank {rank}: New Best Model Saved at Epoch {epoch+1} with Validation Loss: {val_loss:.4f} and NSE: {val_nse:.4f}")
 
-        scheduler.step(val_loss)
+        if params["scheduler"].lower() == "plateau":
+            scheduler.step(val_loss)
+        elif params["scheduler"].lower() == "cosine":
+            scheduler.step()
         print(f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}, PBIAS: {val_pbias:.2f}%")
 
     # End timing
@@ -543,7 +578,7 @@ def investigate_low_skill_targets(low_skill, label_cont, pred_cont, threshold=0.
         std_pred = np.std(pred)
         print(f"Target {t} [Station ID {station_id}]: Mean(obs)={mean_obs:.2f}, Mean(pred)={mean_pred:.2f}, Std(obs)={std_obs:.2f}, Std(pred)={std_pred:.2f}, NSE={nse:.3f}, PBIAS={pb:.2f}%")
 
-def evaluate_best_model(graph_file, checkpoint_path, params, device):
+def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     """Load the best model and evaluate on the test set (rank 0 only) on the original scale.
        Also plots observed (PBS) vs. predicted discharge for each target node.
     """
@@ -551,7 +586,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     # Modify initialize_dataloader to return discharge_min and discharge_max.
     test_loader, graph, target_node_indices, discharge_min, discharge_max, node_to_station = initialize_eval_dataloader(graph_file, params, args)
     
-    model = build_model(params["model"], params, device, graph)
+    model = build_model(params["model"], params, device, graph, args.use_distance)
 
     # 2) Load checkpoint
     print(f"Rank 0: Loading best model from {checkpoint_path}...")
@@ -1039,12 +1074,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--graph_dir", type=str, help="Path to the graph file") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/data/cedar-river-basin/graph-without-catchment-relationship
     parser.add_argument("--checkpoint_dir", type=str, help="Path to save the checkpoint") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/checkpoints_without-catchment-relationship
-    parser.add_argument("--scheduler", type=str, required=True, choices=["slurm", "pbs"])
+    parser.add_argument("--launcher", type=str, required=True, choices=["slurm", "pbs"])
     parser.add_argument("--mode", type=str, required=True, choices=["train", "evaluate"])
     parser.add_argument("--checkpoint", type=str, required=False, help="Path to checkpoint (required for evaluation)")
     parser.add_argument("--catchment_relationship", action="store_true", help="Use catchment relationship in the graph")
     parser.add_argument("--target_only",      action="store_true", help="Use the carved target‐nodes‐only graph")
-    parser.add_argument("--model", choices=["hydronet","stgcn","stgcnwave", "tgcn", "tgcn-hetero", "rgcn", "dcrnn", "graphwavenet", "hydrotransformer"], default="hydronet", help="Which architecture to run (baseline vs. HydroNet)")
+    parser.add_argument("--use_distance",     action="store_true", help="Use distance as edge type")
+    parser.add_argument("--model", choices=["hydronet","gcrnn","stgcn","stgcnwave", "tgcn", "tgcn-hetero", "rgcn", "dcrnn", "graphwavenet", "hydrotransformer"], default="hydronet", help="Which architecture to run (baseline vs. HydroNet)")
     # new flags for your hyper‑parameters:
     parser.add_argument("--epochs",             type=int,   default=30)
     parser.add_argument("--batch_size",         type=int,   default=8)
@@ -1059,6 +1095,7 @@ if __name__ == "__main__":
     parser.add_argument("--output_steps",       type=int,   default=12)
     parser.add_argument("--control_str",        type=str,   default="TTSS")
     parser.add_argument("--optimizer",          type=str,   default="adamw")
+    parser.add_argument("--scheduler",         type=str,   default="plateau")
     parser.add_argument("--lr_weight_decay",    type=float, default=1e-4)
     parser.add_argument("--lr_scheduler_patience", type=int, default=5)
     parser.add_argument("--lr_scheduler_factor",  type=float, default=0.5)
@@ -1080,7 +1117,9 @@ if __name__ == "__main__":
 
     # for model rgcn use: lr 0.001 and L1 loss and rmsprop
     if args.model == "tgcn-hetero":
-        args.learning_rate = 0.003
+        args.learning_rate = 0.01
+        # args.scheduler = "cosine"
+        # args.lr_scheduler_patience = 2
         # args.criterion = "L1"
         # args.optimizer = "rmsprop"
 
@@ -1095,6 +1134,7 @@ if __name__ == "__main__":
         "output_steps":      args.output_steps,
         "control_str":       args.control_str,
         "optimizer":         args.optimizer,
+        "scheduler":          args.scheduler,
         "lr_weight_decay":   args.lr_weight_decay,
         "lr_scheduler_patience": args.lr_scheduler_patience,
         "lr_scheduler_factor":  args.lr_scheduler_factor,
@@ -1115,7 +1155,7 @@ if __name__ == "__main__":
         "tgcn_hidden_size":  args.tgcn_hidden_size
     }
     
-    rank, world_size, device, local_rank = init_distributed(args.scheduler)
+    rank, world_size, device, local_rank = init_distributed(args.launcher)
     # if args.catchment_relationship:
     #     graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}_catchment_edges.dgl"
     # else:
@@ -1125,6 +1165,10 @@ if __name__ == "__main__":
         suffix    = "_catchment_edges_target_only"
     elif args.catchment_relationship:
         suffix    = "_catchment_edges"
+    elif args.use_distance:
+        suffix    = "_distance"
+    elif args.catchment_relationship and args.use_distance:
+        suffix    = "_catchment_edges_distance"
     else:
         suffix    = ""
 
@@ -1168,7 +1212,7 @@ if __name__ == "__main__":
         total_time, total_time_minutes, best_val_loss = train_stgcn(graph_file, checkpoint_path, args, params, device=device, rank=rank, world_size=world_size, local_rank=local_rank)
         print(f"Evaluating model at {checkpoint_path}")
         if rank == 0:
-            best_loss, best_nse = evaluate_best_model(graph_file, checkpoint_path, params, device)
+            best_loss, best_nse = evaluate_best_model(graph_file, checkpoint_path, params, device, args)
             print(f"\n========== Training Summary ==========")
             print(f"Total Training Time: {total_time:.2f} seconds ({total_time_minutes:.2f} minutes)")
             print(f"Final Validation Loss: {best_val_loss:.4f}")
@@ -1179,7 +1223,7 @@ if __name__ == "__main__":
     elif args.mode == "evaluate":
         print(f"Evaluating model at {args.checkpoint}")
         if rank == 0:
-            best_loss, best_nse = evaluate_best_model(graph_file, args.checkpoint, params, device)
+            best_loss, best_nse = evaluate_best_model(graph_file, args.checkpoint, params, device, args)
             print(f"\n========== Evaluation Summary ==========")
             print(f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
             print("======================================\n")
