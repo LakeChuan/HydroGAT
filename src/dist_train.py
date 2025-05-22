@@ -324,7 +324,7 @@ def initialize_dataloader(graph_file, params, args):
     if rank == 0:
         print(f"Graph loaded: {graph_file}")
         print(f"Graph info: {graph}") 
-    if args.catchment_relationship and "edge_type" in graph.edata and params["model"] == "tgcn-hetero":
+    if args.catchment_relationship and "edge_type" in graph.edata and (params["model"] == "tgcn-hetero" or params["model"] == "tgcn-hetero-tt"):
         graph = utils.convert_to_hetero(graph, rank)
         print("flow travel times:", graph.edges['flow'].data['travel_time'])
         print("catchment travel times:", graph.edges['catchment'].data['travel_time'])
@@ -537,7 +537,7 @@ def initialize_eval_dataloader(graph_file, params, args):
     # Load the graph and add self-loops.
     graphs = dgl.load_graphs(graph_file)[0]
     graph = graphs[0].to(device)
-    if args.catchment_relationship and "edge_type" in graph.edata and params["model"] == "tgcn-hetero":
+    if args.catchment_relationship and "edge_type" in graph.edata and (params["model"] == "tgcn-hetero" or params["model"] == "tgcn-hetero-tt"):
         graph = utils.convert_to_hetero(graph, rank)
     else:
         graph = dgl.add_self_loop(graph)
