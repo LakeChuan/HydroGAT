@@ -999,18 +999,19 @@ def plot_horizon_nse_per_target(all_preds, all_labels, station_labels,
         print(f"Saved per-target horizon-NSE to {save_data!r}")
 
     # plot
-    plt.figure(figsize=(8,6))
+    plt.figure(figsize=(15,6))
     markers = ['o','s','^','D','v','<','>', 'P','X','*']  # cycle through
     linestyles = ['-','--','-.',':']
     for t, label in enumerate(station_labels):
         m = markers[t % len(markers)]
         ls = linestyles[t % len(linestyles)]
         plt.plot(hours, nse[t], marker=m, linestyle=ls, label=label)
-
+    # force y‐ticks every 0.5 from 0.0 up to 1.0
+    yticks = np.arange(0.0, 1.1, 0.05)
     plt.xlabel("Forecast lead (hour)")
     plt.ylabel("NSE")
     plt.title("Per‐target NSE vs. lead-time")
-    plt.xticks(hours)
+    plt.xticks(hours, rotation=90)
     plt.grid(True, ls="--", lw=0.5)
     plt.legend(title="Station ID", bbox_to_anchor=(1.05, 1), loc='upper left')
     plt.tight_layout()
