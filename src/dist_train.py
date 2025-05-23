@@ -326,8 +326,8 @@ def initialize_dataloader(graph_file, params, args):
         print(f"Graph info: {graph}") 
     if args.catchment_relationship and "edge_type" in graph.edata and (params["model"] == "tgcn-hetero" or params["model"] == "tgcn-hetero-tt"):
         graph = utils.convert_to_hetero(graph, rank)
-        print("flow travel times:", graph.edges['flow'].data['travel_time'])
-        print("catchment travel times:", graph.edges['catchment'].data['travel_time'])
+        # print("flow travel times:", graph.edges['flow'].data['travel_time'])
+        # print("catchment travel times:", graph.edges['catchment'].data['travel_time'])
     else:
         graph = dgl.add_self_loop(graph)
         if rank == 0:
@@ -455,7 +455,8 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
         raise ValueError(f"Unsupported optimizer: {params['optimizer']}")
     
     if params["scheduler"].lower() == "cosine":
-        scheduler = CosineAnnealingLR(optimizer, T_max=params["epochs"], eta_min=0.0)
+        total_steps = len(train_loader) * params["epochs"]
+        scheduler = CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=0.0)
     elif params["scheduler"].lower() == "plateau":
         scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=params["lr_scheduler_factor"], patience=params["lr_scheduler_patience"], verbose=True)
     else:
@@ -508,6 +509,10 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
+            # if params["scheduler"].lower() == "plateau":
+            #     scheduler.step(val_loss)
+            if params["scheduler"].lower() == "cosine":
+                scheduler.step()
         # Reset hidden states for TGCN-Hetero-TT
         if params["model"] == "tgcn-hetero-tt":
             model.module.reset_hidden()
@@ -522,8 +527,8 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
 
         if params["scheduler"].lower() == "plateau":
             scheduler.step(val_loss)
-        elif params["scheduler"].lower() == "cosine":
-            scheduler.step()
+        # elif params["scheduler"].lower() == "cosine":
+        #     scheduler.step()
         print(f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}, PBIAS: {val_pbias:.2f}%")
 
     # End timing
@@ -1007,7 +1012,8 @@ def plot_horizon_nse_per_target(all_preds, all_labels, station_labels,
         ls = linestyles[t % len(linestyles)]
         plt.plot(hours, nse[t], marker=m, linestyle=ls, label=label)
     # force y‐ticks every 0.5 from 0.0 up to 1.0
-    yticks = np.arange(0.0, 1.1, 0.05)
+    yticks = np.arange(0.0, 1.1, 0.1)
+    plt.yticks(yticks)
     plt.xlabel("Forecast lead (hour)")
     plt.ylabel("NSE")
     plt.title("Per‐target NSE vs. lead-time")
@@ -1059,12 +1065,12 @@ def plot_horizon_nse(all_preds, all_labels,
         print(f"Saved horizon-NSE to {save_data!r}")
 
     # plot
-    plt.figure(figsize=(5, 3.5))
+    plt.figure(figsize=(8, 3.5))
     plt.plot(hours, nse_per_h, marker="o")
     plt.xlabel("Forecast lead (hour)")
     plt.ylabel("NSE")
     plt.title("NSE vs. lead-time")
-    plt.xticks(hours)                    # 1‥12
+    plt.xticks(hours, rotation=90)
     plt.grid(True, ls="--", lw=0.5)
     plt.tight_layout()
     if save_fig:
