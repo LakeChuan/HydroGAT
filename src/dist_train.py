@@ -214,7 +214,7 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             T_past=params["input_steps"],
             T_future=params["output_steps"],
             hidden=32,
-            K=2,
+            K=1,
             device=device
         ).to(device)
     elif name == "dcrnn":
@@ -223,7 +223,7 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             T_past=params["input_steps"],
             T_future=params["output_steps"],
             hidden=32,
-            K=2,
+            K=1,
             device=device
         ).to(device)
     elif name == "graphwavenet":
@@ -232,7 +232,7 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             T_past=params["input_steps"],
             T_future=params["output_steps"],
             hidden_dim=32,
-            K=2,
+            K=1,
             layers=6,
             device=device
         ).to(device)
@@ -242,7 +242,7 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             T_past=params["input_steps"],
             T_future=params["output_steps"],
             hidden_dim=32,
-            K=2,
+            K=1,
             lstm_layers=4,
             device=device
         ).to(device)
@@ -265,7 +265,9 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             output_steps=params["output_steps"],
             s_heads=params["spatial_heads"],
             t_heads=params["temporal_heads"],
-            use_distance=use_distance      
+            conv_type=params["conv_type"],
+            use_distance=use_distance,
+            K=params["hops"],      
         ).to(device)
     elif name == "stgcn":
         return STGCN(
@@ -424,13 +426,6 @@ def initialize_dataloader(graph_file, params, args):
 
 def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_size, local_rank):
     """Train the STGCN model using distributed training."""
-
-    if rank == 0:
-        print("\n##################\nHyperparameters:")
-        for key, value in params.items():
-            print(f"{key}: {value}")
-        print("##################\n")
-
     if rank == 0:
         print("Loading graph...")
     
@@ -818,9 +813,15 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     print(f"\nSaved per-target metrics to {csv_path}")
 
     # --- Create a scatter plot using the stitched data ---
-    fig, axes = plt.subplots(3, 6, figsize=(25, 15))
+    n_targets = len(per_target_metrics)
+    # choose how many columns you want (up to, say, 6)
+    ncols = min(6, n_targets)
+    nrows = math.ceil(n_targets / ncols)
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * 4, nrows * 4), squeeze=False)
     axes = axes.flatten()
     for idx, (node_id, sid, *_) in enumerate(per_target_metrics):
+        ax = axes[idx]
         obs    = label_cont[idx, :]
         pred   = pred_cont[idx, :]
         # recompute for title
@@ -837,9 +838,9 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         ax.set_ylabel("Pred")
         ax.legend(fontsize="small")
 
-    # remove unused subplots
-    for j in range(n_targets, len(axes)):
-        fig.delaxes(axes[j])
+    # remove any unused axes
+    for ax in axes[n_targets:]:
+        fig.delaxes(ax)
 
     plt.tight_layout()
     plt.savefig(csv_path.replace("_per_target_metrics.csv", "_scatter_stitched.png"), dpi=300)
@@ -857,7 +858,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         start_dt = pd.to_datetime(f"{year}-{int(params['month_start']):02d}-01")
         times = pd.date_range(start=start_dt, periods=hours, freq="h")
 
-        fig, axes = plt.subplots(3, 6, figsize=(25, 15), sharex=True)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * 4, nrows * 4), squeeze=False, sharex=True)
         axes = axes.flatten()
 
         for idx, (_, sid, *_) in enumerate(per_target_metrics):
@@ -877,8 +878,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             ax.legend(fontsize="small")
             ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%m/%d'))
 
-        for j in range(n_targets, len(axes)):
-            fig.delaxes(axes[j])
+        for ax in axes[n_targets:]:
+            fig.delaxes(ax)
 
         plt.tight_layout()
         fname = csv_path.replace("_per_target_metrics.csv",
@@ -1193,7 +1194,9 @@ if __name__ == "__main__":
         help="hidden size for the TGCN baseline"
     )
     parser.add_argument("--learning_rate",      type=float, default=0.001)
+    parser.add_argument("--conv_type",          type=str,   default="gat", choices=["gcn", "cheb", "gat"])
     parser.add_argument("--input_steps",        type=int,   default=72)
+    parser.add_argument("--hops",        type=int,   default=2)
     parser.add_argument("--output_steps",       type=int,   default=12)
     parser.add_argument("--control_str",        type=str,   default="TTSS")
     parser.add_argument("--optimizer",          type=str,   default="adamw")
@@ -1254,10 +1257,17 @@ if __name__ == "__main__":
         "spatial_heads":         args.s_heads,
         "temporal_heads":        args.t_heads,
         "basin_name":        args.basin_name,
-        "tgcn_hidden_size":  args.tgcn_hidden_size
+        "tgcn_hidden_size":  args.tgcn_hidden_size,
+        "hops":              args.hops,
+        "conv_type": args.conv_type
     }
     
     rank, world_size, device, local_rank = init_distributed(args.launcher)
+    if rank == 0:
+        print("\n##################\nHyperparameters:")
+        for key, value in params.items():
+            print(f"{key}: {value}")  
+        print("##################\n")
     # if args.catchment_relationship:
     #     graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}_catchment_edges.dgl"
     # else:
