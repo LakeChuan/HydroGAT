@@ -8,7 +8,18 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from tqdm import tqdm
 from models.hydronet import HydroNet
+from models.baselines.stgcnwave import STGCN_WAVE
+from models.baselines.tgcn import TGCN
+from models.baselines.tgcnhetero import TGCN_Hetero
+from models.baselines.tgcnheterott import TGCN_Hetero_TT
+from models.baselines.rgcn import RecurrentGCN
+from models.baselines.dcrnn import DCRNN
+from models.baselines.graphwavenet import GraphWaveNet
+from models.baselines.gcrnn import GCRNN
+from models.baselines.stgcn import STGCN
+from models.baselines.hydrotransformer import HydroTransformer
 from torch.utils.data import DataLoader, DistributedSampler, Sampler, random_split
+from torch.optim.lr_scheduler import CosineAnnealingLR
 import os
 import math
 from torch.utils.data import Subset
@@ -54,8 +65,6 @@ def init_distributed(scheduler):
     print(f"Rank {rank} initialized with world size {world_size} on device {device} (CUDA: {use_cuda}).")
 
     return rank, world_size, device, local_rank
-
-
 
 class SequentialDistributedSampler(Sampler):
     """A sequential sampler for distributed training that ensures each rank gets a non-overlapping subset of the dataset in sequential order."""
@@ -142,7 +151,134 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
 
         return past_inputs, future_precip, labels  # Shapes: (input_steps, num_nodes, 2), (output_steps, num_nodes, 1), (output_steps, num_target_nodes)
 
-
+def build_model(name, params, device, g, use_distance=False, target_node_indices=None):
+    if name == "hydronet":
+        return HydroNet(
+            c=params["hidden_channels"],
+            bw_size=params["input_steps"],
+            fw_size=params["output_steps"],
+            s_heads=params["spatial_heads"],
+            t_heads=params["temporal_heads"],
+            device=device,
+            control_str=params["control_str"]
+        ).to(device)
+    elif name == "stgcnwave":
+        return STGCN_WAVE(
+            c=params["hidden_channels"],
+            bw_size=params["input_steps"],
+            fw_size=params["output_steps"],
+            device=device,
+            control_str="TST"  # strictly TST
+        ).to(device)
+    elif name == "tgcn-hetero":
+        n_flow  = g.number_of_edges('flow')
+        n_catch = g.number_of_edges('catchment')
+        # convert target node to tensor if not already
+        if isinstance(target_node_indices, list):
+            target_node_indices = torch.tensor(target_node_indices)
+        elif isinstance(target_node_indices, np.ndarray):
+            target_node_indices = torch.from_numpy(target_node_indices)
+        return TGCN_Hetero(
+            in_feats=2,
+            hidden_size=params["tgcn_hidden_size"],
+            output_steps=params["output_steps"],
+            s_heads=params["spatial_heads"],
+            t_heads=params["temporal_heads"],
+            n_flow_edges=n_flow,
+            n_catch_edges=n_catch,
+            graph=g,
+            target_nodes=target_node_indices            
+        ).to(device)
+    elif name == "tgcn-hetero-tt":
+        n_flow  = g.number_of_edges('flow')
+        n_catch = g.number_of_edges('catchment')
+        # convert target node to tensor if not already
+        if isinstance(target_node_indices, list):
+            target_node_indices = torch.tensor(target_node_indices)
+        elif isinstance(target_node_indices, np.ndarray):
+            target_node_indices = torch.from_numpy(target_node_indices)
+        return TGCN_Hetero_TT(
+            in_feats=2,
+            hidden_size=params["tgcn_hidden_size"],
+            output_steps=params["output_steps"],
+            s_heads=params["spatial_heads"],
+            t_heads=params["temporal_heads"],
+            n_flow_edges=n_flow,
+            n_catch_edges=n_catch,
+            graph=g,
+            target_nodes=target_node_indices            
+        ).to(device)
+    elif name == "rgcn":
+        return RecurrentGCN(
+            C_in=2,
+            T_past=params["input_steps"],
+            T_future=params["output_steps"],
+            hidden=32,
+            K=1,
+            device=device
+        ).to(device)
+    elif name == "dcrnn":
+        return DCRNN(
+            C_in=2,
+            T_past=params["input_steps"],
+            T_future=params["output_steps"],
+            hidden=32,
+            K=1,
+            device=device
+        ).to(device)
+    elif name == "graphwavenet":
+        return GraphWaveNet(
+            C_in=2,
+            T_past=params["input_steps"],
+            T_future=params["output_steps"],
+            hidden_dim=32,
+            K=1,
+            layers=6,
+            device=device
+        ).to(device)
+    elif name == "gcrnn":
+        return GCRNN(
+            C_in=2,
+            T_past=params["input_steps"],
+            T_future=params["output_steps"],
+            hidden_dim=32,
+            K=1,
+            lstm_layers=4,
+            device=device
+        ).to(device)
+    elif name == "hydrotransformer":
+        return HydroTransformer(
+            in_feats     = 2,
+            d_model      = 32, # transformer embedding size
+            t_heads      = params["temporal_heads"],
+            t_layers     = 2,
+            hidden_size  = 32,
+            s_heads      = params["spatial_heads"],
+            output_steps = params["output_steps"],
+            dropout      = params.get("dropout", 0.1),
+        ).to(device)
+    elif name == "tgcn":
+        print(f"Using TGCN with distance: {use_distance}")
+        return TGCN(
+            in_feats=2,
+            hidden_size=params["tgcn_hidden_size"],
+            output_steps=params["output_steps"],
+            s_heads=params["spatial_heads"],
+            t_heads=params["temporal_heads"],
+            conv_type=params["conv_type"],
+            use_distance=use_distance,
+            K=params["hops"],      
+        ).to(device)
+    elif name == "stgcn":
+        return STGCN(
+            c=2,
+            bw_size=params["input_steps"],
+            fw_size=params["output_steps"],
+            device=device,
+            control_str="TST"
+        ).to(device)
+    else:
+        raise ValueError(f"Unknown model {name}")
 
 def compute_season_boundaries_from_filename(graph_file, total_timesteps, args):
     """
@@ -157,10 +293,13 @@ def compute_season_boundaries_from_filename(graph_file, total_timesteps, args):
     basename = os.path.basename(graph_file)
     # Example filename: "graph_2016_2018_months_5-9.dgl"
     # pattern = r"([A-Za-z0-9_-]+)_graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)\.dgl"
-    if args.catchment_relationship:
-        pattern = r"([A-Za-z0-9_-]+)_graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)_catchment_edges\.dgl"
-    else:
-        pattern = r"([A-Za-z0-9_-]+)_graph_(\d{4})_(\d{4})_months_(\d+)-(\d+)\.dgl"
+    pattern = (
+        r"(?P<basin>[A-Za-z0-9_-]+)_graph_"
+        r"(?P<start_year>\d{4})_(?P<end_year>\d{4})_months_"
+        r"(?P<start_month>\d+)-(?P<end_month>\d+)"
+        r"(?:_catchment_edges(?:_target_only)?)?"
+        r"\.dgl$"
+    )
 
     m = re.match(pattern, basename)
     if not m:
@@ -183,7 +322,18 @@ def initialize_dataloader(graph_file, params, args):
     # Load the graph
     graphs = dgl.load_graphs(graph_file)[0]
     graph = graphs[0].to(device)
-    graph = dgl.add_self_loop(graph)
+    # print graph
+    if rank == 0:
+        print(f"Graph loaded: {graph_file}")
+        print(f"Graph info: {graph}") 
+    if args.catchment_relationship and "edge_type" in graph.edata and (params["model"] == "tgcn-hetero" or params["model"] == "tgcn-hetero-tt"):
+        graph = utils.convert_to_hetero(graph, rank)
+        # print("flow travel times:", graph.edges['flow'].data['travel_time'])
+        # print("catchment travel times:", graph.edges['catchment'].data['travel_time'])
+    else:
+        graph = dgl.add_self_loop(graph)
+        if rank == 0:
+            print("Using standard homogenous graph with self-loops.")
 
     # (Assume node features and labels have been saved in the graph)
     node_features = graph.ndata['features']  # shape: (num_nodes, timesteps)
@@ -274,17 +424,8 @@ def initialize_dataloader(graph_file, params, args):
 
     return train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max, test_seasons, season_boundaries
 
-
-
 def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_size, local_rank):
     """Train the STGCN model using distributed training."""
-
-    if rank == 0:
-        print("\n##################\nHyperparameters:")
-        for key, value in params.items():
-            print(f"{key}: {value}")
-        print("##################\n")
-
     if rank == 0:
         print("Loading graph...")
     
@@ -293,14 +434,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     if rank == 0:
         print(f"Initializing model on device {device}...")
 
-    model = HydroNet(
-        c=params["hidden_channels"],
-        bw_size=params["input_steps"],
-        fw_size=params["output_steps"],
-        num_heads=params["num_heads"],
-        device=device,
-        control_str=params["control_str"]
-    ).to(device)
+    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices)
 
     model = DDP(model, device_ids=[local_rank] if torch.cuda.is_available() else None, find_unused_parameters=True)
 
@@ -314,11 +448,22 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
         optimizer = optim.RMSprop(model.parameters(), lr=params["learning_rate"], alpha=params["rmsprop_step_size"], eps=params["rmsprop_gamma"])
     else:
         raise ValueError(f"Unsupported optimizer: {params['optimizer']}")
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=params["lr_scheduler_factor"], patience=params["lr_scheduler_patience"], verbose=True)
+    
+    if params["scheduler"].lower() == "cosine":
+        total_steps = len(train_loader) * params["epochs"]
+        scheduler = CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=0.0)
+    elif params["scheduler"].lower() == "plateau":
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=params["lr_scheduler_factor"], patience=params["lr_scheduler_patience"], verbose=True)
+    else:
+        raise ValueError(f"Unsupported scheduler: {params['scheduler']}")
+
+
     if params["criterion"].lower() == "mse":
         criterion = nn.MSELoss()
     elif params["criterion"].lower() == "mae":
         criterion = nn.L1Loss()
+    elif params["criterion"] == "L1":
+        criterion = nn.L1Loss(reduction='mean')
     else:
         pass
 
@@ -346,8 +491,10 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
 
             optimizer.zero_grad()
             with autocast():
-                predictions = model(batch_inputs, batch_future_precip, graph)
-                # print(f"Rank {rank}: Predictions Shape: {predictions.shape}")
+                if params["model"] == "tgcn-hetero":
+                    predictions = model(batch_inputs, batch_future_precip)
+                else:
+                    predictions = model(batch_inputs, batch_future_precip, graph)
                 predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)
                 if params["criterion"].lower() == "weighted_mse":
                     loss = utils.weighted_mse_loss(predictions, batch_labels)
@@ -357,7 +504,13 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
-
+            # if params["scheduler"].lower() == "plateau":
+            #     scheduler.step(val_loss)
+            if params["scheduler"].lower() == "cosine":
+                scheduler.step()
+        # Reset hidden states for TGCN-Hetero-TT
+        if params["model"] == "tgcn-hetero-tt":
+            model.module.reset_hidden()
         # Validate model
         val_loss, val_nse, val_pbias = evaluate(model, graph, val_loader, target_node_indices, device)
 
@@ -367,7 +520,10 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
             torch.save(model.module.state_dict(), checkpoint_path)
             print(f"Rank {rank}: New Best Model Saved at Epoch {epoch+1} with Validation Loss: {val_loss:.4f} and NSE: {val_nse:.4f}")
 
-        scheduler.step(val_loss)
+        if params["scheduler"].lower() == "plateau":
+            scheduler.step(val_loss)
+        # elif params["scheduler"].lower() == "cosine":
+        #     scheduler.step()
         print(f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}, PBIAS: {val_pbias:.2f}%")
 
     # End timing
@@ -377,12 +533,16 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     dist.destroy_process_group()
     return total_time, total_time_minutes, best_val_loss
 
-
 def initialize_eval_dataloader(graph_file, params, args):
     # Load the graph and add self-loops.
     graphs = dgl.load_graphs(graph_file)[0]
     graph = graphs[0].to(device)
-    graph = dgl.add_self_loop(graph)
+    if args.catchment_relationship and "edge_type" in graph.edata and (params["model"] == "tgcn-hetero" or params["model"] == "tgcn-hetero-tt"):
+        graph = utils.convert_to_hetero(graph, rank)
+    else:
+        graph = dgl.add_self_loop(graph)
+        if rank == 0:
+            print("Using standard homogenous graph with self-loops.")
     # Get node features and discharge labels.
     node_features = graph.ndata['features']  # shape: (num_nodes, timesteps)
     discharge_labels = graph.ndata['labels']   # shape: (num_nodes, timesteps)
@@ -442,7 +602,7 @@ def investigate_low_skill_targets(low_skill, label_cont, pred_cont, threshold=0.
         std_pred = np.std(pred)
         print(f"Target {t} [Station ID {station_id}]: Mean(obs)={mean_obs:.2f}, Mean(pred)={mean_pred:.2f}, Std(obs)={std_obs:.2f}, Std(pred)={std_pred:.2f}, NSE={nse:.3f}, PBIAS={pb:.2f}%")
 
-def evaluate_best_model(graph_file, checkpoint_path, params, device):
+def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     """Load the best model and evaluate on the test set (rank 0 only) on the original scale.
        Also plots observed (PBS) vs. predicted discharge for each target node.
     """
@@ -450,14 +610,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     # Modify initialize_dataloader to return discharge_min and discharge_max.
     test_loader, graph, target_node_indices, discharge_min, discharge_max, node_to_station = initialize_eval_dataloader(graph_file, params, args)
     
-    model = HydroNet(
-        c=params["hidden_channels"],
-        bw_size=params["input_steps"],
-        fw_size=params["output_steps"],
-        num_heads=params["num_heads"],
-        device=device,
-        control_str=params["control_str"]
-    ).to(device)
+    model = build_model(params["model"], params, device, graph, args.use_distance)
 
     # 2) Load checkpoint
     print(f"Rank 0: Loading best model from {checkpoint_path}...")
@@ -465,12 +618,16 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     new_state_dict = {k.replace("module.", ""): v for k, v in checkpoint.items()}
     model.load_state_dict(new_state_dict, strict=False)
     model.eval()
+    if params["model"] == "tgcn-hetero-tt":
+        model.reset_hidden() # reset hidden states for TGCN-Hetero-TT
 
     # 3) Choose loss criterion (MSE or MAE) -- we'll compute metrics on the original scale.
     if params["criterion"].lower() == "mse":
         criterion = nn.MSELoss(reduction='none')
     elif params["criterion"].lower() == "mae":
         criterion = nn.L1Loss(reduction='none')
+    elif params["criterion"] == "L1":
+        criterion = nn.L1Loss(reduction='mean')
     else:
         raise ValueError(f"Unsupported criterion: {params['criterion']}")
 
@@ -480,18 +637,33 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     total_count = 0
 
     with torch.no_grad():
-        for i, (batch_inputs, batch_future_precip, batch_labels) in enumerate(test_loader): 
-            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)  # (B, n_channels, input_steps, num_nodes)
+        for i, (batch_inputs, batch_future_precip, batch_labels) in enumerate(test_loader):
+            # move / reshape to (B, C, T, N)
+            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)
             batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device, non_blocking=True)
-            batch_labels = batch_labels.to(device, non_blocking=True)  # shape: (B, output_steps, #targets)
+            batch_labels = batch_labels.to(device, non_blocking=True)  # (B, out_steps, #targets)
 
-            # Forward pass: predictions are on normalized scale.
-            predictions, catchment_attn = model(batch_inputs, batch_future_precip, graph, return_attention=True)
-            if i == 0 and rank == 0:
+            # forward pass: hydronet gives (preds, attn), baseline only preds
+            if params["model"] == "hydronet":
+                predictions, catchment_attn = model(batch_inputs,
+                                                    batch_future_precip,
+                                                    graph,
+                                                    return_attention=True)
+            if params["model"] == "tgcn-hetero":
+                predictions = model(batch_inputs, batch_future_precip)
+                catchment_attn = None
+            else:
+                predictions = model(batch_inputs,
+                                        batch_future_precip,
+                                        graph)
+                catchment_attn = None
+
+            # only for hydronet (once) plot attention
+            if catchment_attn is not None and i == 0 and rank == 0:
                 extract_and_plot_catchment_attention_heads_from_tensor(
                     attn=catchment_attn,
                     graph=graph,
-                    target_node_indices=target_node_indices,  # ← pass this
+                    target_node_indices=target_node_indices,
                     max_cols=4,
                     figsize_per_plot=(4, 4),
                     filename=checkpoint_path.replace(".pt", "_attn_heads.png"),
@@ -523,22 +695,37 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     all_preds = torch.cat(all_preds, dim=0)  # Expected shape: (total_samples, #targets, output_steps)
     all_labels = torch.cat(all_labels, dim=0)  # Same shape
     
-    # Compute overall NSE on original scale.
+    # --- UN-STITCHED METRICS (original scale) ----
     preds_flat = all_preds.reshape(-1)
     labels_flat = all_labels.reshape(-1)
-    sse = ((labels_flat - preds_flat)**2).sum()
-    sst = ((labels_flat - labels_flat.mean())**2).sum()
-    nse_overall = 1 - sse / sst if sst > 0 else float('nan')
 
-    print(f"Test Loss: {avg_loss:.4f}, Overall NSE (without stitching): {nse_overall:.4f}")
+    # Compute metrics on the unstitched series.
+    nse_unst   = utils.compute_nse (labels_flat, preds_flat)
+    rmse_unst  = utils.compute_nrmse(labels_flat, preds_flat)
+    mae_unst   = utils.compute_nmae (labels_flat, preds_flat)
+    mape_unst  = utils.compute_mape(labels_flat, preds_flat)
+    kge_unst   = utils.compute_kge (labels_flat, preds_flat)
+    pbias_unst = utils.compute_pbias(labels_flat, preds_flat)
+
+    print(f"Test Loss: {avg_loss:.4f}")
+    print("Un-stitched overall metrics (orig scale): "
+          f"NSE={nse_unst:.3f}, RMSE={rmse_unst:.3f}, MAE={mae_unst:.3f}, "
+          f"MAPE={mape_unst:.2f}%, KGE={kge_unst:.3f}, PBIAS={pbias_unst:.2f}%")
 
     # plot hourly nse
     plot_horizon_nse(
-        all_preds,                         # still shape (N, targets, 12)
-        all_labels,
-        save_fig = checkpoint_path.replace(".pt", "_horizon_nse.png"),
-        save_data= checkpoint_path.replace(".pt", "_horizon_nse.csv"),
+        all_preds, all_labels,
+        save_fig  = checkpoint_path.replace(".pt", "_horizon_nse.png"),
+        save_data = checkpoint_path.replace(".pt", "_horizon_nse.csv"),
     )
+    station_labels = [ str(node_to_station[int(nid)]) for nid in target_node_indices.cpu().numpy() ]
+    # plot horizon per target nse
+    plot_horizon_nse_per_target(
+        all_preds, all_labels, station_labels,
+        save_fig  = checkpoint_path.replace(".pt", "_horizon_per_target_nse.png"),
+        save_data = checkpoint_path.replace(".pt", "_horizon_per_target_nse.csv"),
+    )
+
     # --- Stitch the sliding-window predictions into a continuous series ---
     N_samples, n_targets, O = all_preds.shape
     T_total = N_samples + O - 1
@@ -560,43 +747,56 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     flat_obs  = label_cont.ravel()
     flat_pred = pred_cont.ravel()
 
-    sse_all = np.sum((flat_obs - flat_pred)**2)
-    sst_all = np.sum((flat_obs - flat_obs.mean())**2)
-    nse_all = 1 - sse_all/sst_all if sst_all > 0 else np.nan
+    nse_all   = utils.compute_nse(flat_obs, flat_pred)
+    rmse_all  = utils.compute_nrmse(flat_obs, flat_pred)
+    mae_all   = utils.compute_nmae(flat_obs, flat_pred)
+    mape_all  = utils.compute_mape(flat_obs, flat_pred)
+    kge_all   = utils.compute_kge(flat_obs, flat_pred)
+    pbias_all = utils.compute_pbias(flat_obs, flat_pred)
 
-    print(f"Overall NSE (stitched): {nse_all:.3f}")
+    print("\n=== Overall metrics (stitched) ===")
+    print(f"NSE   : {nse_all:.3f}")
+    print(f"NRMSE  : {rmse_all:.3f}%")
+    print(f"NMAE   : {mae_all:.3f}%")
+    print(f"MAPE% : {mape_all:.2f}%")
+    print(f"KGE   : {kge_all:.3f}")
+    print(f"PBIAS%: {pbias_all:.2f}%")
 
     # --- Compute metrics on the stitched series per target ---
     per_target_metrics = []   # (node_id, station_id, nse, pbias)
     low_skill = []            # same, but only for nse<0.5
-
     for idx, node_id in enumerate(target_node_indices):
         sid    = node_to_station[int(node_id)]
         obs    = label_cont[idx, :]
         pred   = pred_cont[idx, :]
 
-        # NSE
-        sse_i = np.sum((obs - pred) ** 2)
-        sst_i = np.sum((obs - obs.mean()) ** 2)
-        nse_i = 1 - sse_i / sst_i if sst_i > 0 else np.nan
+        nse_i   = utils.compute_nse(obs, pred)
+        rmse_i  = utils.compute_nrmse(obs, pred)
+        mae_i   = utils.compute_nmae(obs, pred)
+        mape_i  = utils.compute_mape(obs, pred)
+        kge_i   = utils.compute_kge(obs, pred)
+        pbias_i = utils.compute_pbias(obs, pred)
 
-        # PBIAS
-        pbias_i = 100.0 * np.sum(obs - pred) / np.sum(obs) if np.sum(obs) > 0 else np.nan
+        per_target_metrics.append((
+            node_id.item(), sid,
+            nse_i, rmse_i, mae_i, mape_i, kge_i, pbias_i
+        ))
 
-        per_target_metrics.append((node_id.item(), sid, nse_i, pbias_i))
         if nse_i < 0.5:
             low_skill.append((node_id.item(), sid, nse_i, pbias_i))
 
     # 3) Print per-target table
-    print("\n=== Per-target NSE & PBIAS (stitched series) ===")
-    print(f"{'Station':>10s} {'Node':>6s} {'NSE':>8s} {'PBIAS%':>8s}")
-    for node_id, sid, nse_i, pbias_i in per_target_metrics:
-        print(f"{sid:10d} {node_id:6d} {nse_i:8.3f} {pbias_i:8.2f}")
+    print("\n=== Per‐target metrics (stitched series) ===")
+    print(f"{'Station':>8s} {'Node':>6s} {'NSE':>6s} {'RMSE':>6s} {'MAE':>6s} {'MAPE%':>7s} {'KGE':>6s} {'PBIAS%':>7s}")
+    for (node_id, sid, nse_i, rmse_i, mae_i, mape_i, kge_i, pbias_i) in per_target_metrics:
+        print(f"{sid:8d} {node_id:6d} "
+            f"{nse_i:6.3f} {rmse_i:6.3f} {mae_i:6.3f} "
+            f"{mape_i:7.2f} {kge_i:6.3f} {pbias_i:7.2f}")
 
     if low_skill:
         print("\nLow-skill stations (NSE < 0.5):")
         for node_id, sid, nse_i, pbias_i in low_skill:
-            print(f"  Station {sid}: NSE={nse_i:.3f}, PBIAS={pbias_i:.2f}%")
+            print(f"  Station {sid}: NSE={nse_i:.3f}, PBIAS={pbias_i:.2f}%, Node ID={node_id}, RMSE={rmse_i:.3f}, MAE={mae_i:.3f}, MAPE%={mape_i:.2f}%, KGE={kge_i:.3f}")
     
     # investigate_low_skill_targets(low_skill, label_cont, pred_cont)
 
@@ -605,20 +805,27 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
     csv_path = base + "_per_target_metrics.csv"
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["node_id","station_id","nse","pbias_percent"])
+        writer.writerow([
+            "node_id","station_id",
+            "nse","rmse","mae","mape","kge","pbias_percent"
+        ])
         writer.writerows(per_target_metrics)
     print(f"\nSaved per-target metrics to {csv_path}")
 
     # --- Create a scatter plot using the stitched data ---
-    fig, axes = plt.subplots(3, 6, figsize=(25, 15))
+    n_targets = len(per_target_metrics)
+    # choose how many columns you want (up to, say, 6)
+    ncols = min(6, n_targets)
+    nrows = math.ceil(n_targets / ncols)
+
+    fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * 4, nrows * 4), squeeze=False)
     axes = axes.flatten()
-    for idx, (node_id, sid, _, _) in enumerate(per_target_metrics):
+    for idx, (node_id, sid, *_) in enumerate(per_target_metrics):
+        ax = axes[idx]
         obs    = label_cont[idx, :]
         pred   = pred_cont[idx, :]
         # recompute for title
-        sse_i = np.sum((obs - pred) ** 2)
-        sst_i = np.sum((obs - obs.mean()) ** 2)
-        nse_i = 1 - sse_i / sst_i if sst_i > 0 else np.nan
+        nse_i  = utils.compute_nse(obs, pred)
         r2_i  = (np.corrcoef(obs, pred)[0,1]**2
                  if np.std(obs)>0 and np.std(pred)>0 else np.nan)
 
@@ -631,9 +838,9 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         ax.set_ylabel("Pred")
         ax.legend(fontsize="small")
 
-    # remove unused subplots
-    for j in range(n_targets, len(axes)):
-        fig.delaxes(axes[j])
+    # remove any unused axes
+    for ax in axes[n_targets:]:
+        fig.delaxes(ax)
 
     plt.tight_layout()
     plt.savefig(csv_path.replace("_per_target_metrics.csv", "_scatter_stitched.png"), dpi=300)
@@ -651,16 +858,14 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         start_dt = pd.to_datetime(f"{year}-{int(params['month_start']):02d}-01")
         times = pd.date_range(start=start_dt, periods=hours, freq="h")
 
-        fig, axes = plt.subplots(3, 6, figsize=(25, 15), sharex=True)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * 4, nrows * 4), squeeze=False, sharex=True)
         axes = axes.flatten()
 
-        for idx, (_, sid, _, _) in enumerate(per_target_metrics):
+        for idx, (_, sid, *_) in enumerate(per_target_metrics):
             obs_season = label_cont[idx, start:end]
             pred_season= pred_cont[idx, start:end]
             # seasonal NSE/R²
-            sse_s = np.sum((obs_season - pred_season)**2)
-            sst_s = np.sum((obs_season - obs_season.mean())**2)
-            nse_s = 1 - sse_s/sst_s if sst_s>0 else np.nan
+            nse_s  = utils.compute_nse(obs_season, pred_season)
             r2_s  = (np.corrcoef(obs_season, pred_season)[0,1]**2
                      if np.std(obs_season)>0 and np.std(pred_season)>0 else np.nan)
 
@@ -673,8 +878,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
             ax.legend(fontsize="small")
             ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%m/%d'))
 
-        for j in range(n_targets, len(axes)):
-            fig.delaxes(axes[j])
+        for ax in axes[n_targets:]:
+            fig.delaxes(ax)
 
         plt.tight_layout()
         fname = csv_path.replace("_per_target_metrics.csv",
@@ -682,7 +887,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device):
         plt.savefig(fname, dpi=300)
         print(f"Saved seasonal plot for {year}: {fname}")
 
-    return avg_loss, nse_overall.item()
+    return avg_loss, nse_all
 
 def evaluate(model, graph, loader, target_node_indices, device):
     model.eval()
@@ -714,7 +919,10 @@ def evaluate(model, graph, loader, target_node_indices, device):
             batch_labels = batch_labels.to(device)
 
             # forward pass
-            preds = model(batch_inputs, batch_future_precip, graph)
+            if params["model"] == "tgcn-hetero":
+                preds = model(batch_inputs, batch_future_precip)
+            else:
+                preds = model(batch_inputs, batch_future_precip, graph)
             preds = preds[:, :, target_node_indices].permute(0, 2, 1)
             # => shape [batch, #targets, output_steps]
 
@@ -759,6 +967,69 @@ def evaluate(model, graph, loader, target_node_indices, device):
 
     return val_loss.item(), nse_global.item(), pbias_global.item()
 
+def plot_horizon_nse_per_target(all_preds, all_labels, station_labels,
+                                save_fig=None, save_data=None):
+    """
+    Plot NSE vs. lead hour for each target station on a single figure.
+
+    Args:
+      all_preds      : Tensor/ndarray, shape (N_samples, n_targets, O)
+      all_labels     : Tensor/ndarray, same shape
+      station_labels : list of str, length n_targets
+      save_fig       : path, if provided will save the figure
+      save_data      : path, if provided will dump a CSV of NSEs
+    """
+    # to numpy arrays
+    p = all_preds.cpu().numpy() if hasattr(all_preds, "cpu") else np.asarray(all_preds)
+    y = all_labels.cpu().numpy() if hasattr(all_labels, "cpu") else np.asarray(all_labels)
+
+    N, n_targets, O = p.shape
+    hours = np.arange(1, O+1)
+
+    # compute per-target, per-horizon NSE
+    nse = np.zeros((n_targets, O), dtype=float)
+    for t in range(n_targets):
+        for h in range(O):
+            yt = y[:, t, h].ravel()
+            yp = p[:, t, h].ravel()
+            sse = np.sum((yt - yp) ** 2)
+            sst = np.sum((yt - yt.mean()) ** 2)
+            nse[t, h] = 1 - sse/sst if sst > 0 else np.nan
+
+    # optionally save data
+    if save_data:
+        import pandas as pd
+        df = pd.DataFrame(nse.T, index=hours, columns=station_labels)
+        df.index.name = "hour"
+        df.to_csv(save_data)
+        print(f"Saved per-target horizon-NSE to {save_data!r}")
+
+    # plot
+    plt.figure(figsize=(15,6))
+    markers = ['o','s','^','D','v','<','>', 'P','X','*']  # cycle through
+    linestyles = ['-','--','-.',':']
+    for t, label in enumerate(station_labels):
+        m = markers[t % len(markers)]
+        ls = linestyles[t % len(linestyles)]
+        plt.plot(hours, nse[t], marker=m, linestyle=ls, label=label)
+    # force y‐ticks every 0.5 from 0.0 up to 1.0
+    yticks = np.arange(0.0, 1.1, 0.1)
+    plt.yticks(yticks)
+    plt.xlabel("Forecast lead (hour)")
+    plt.ylabel("NSE")
+    plt.title("Per‐target NSE vs. lead-time")
+    plt.xticks(hours, rotation=90)
+    plt.grid(True, ls="--", lw=0.5)
+    plt.legend(title="Station ID", bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.tight_layout()
+
+    if save_fig:
+        plt.savefig(save_fig, dpi=300, bbox_inches='tight')
+        print(f"Saved figure to {save_fig!r}")
+
+    plt.show()
+    return nse
+
 def plot_horizon_nse(all_preds, all_labels,
                      save_fig=None,
                      save_data=None):
@@ -795,12 +1066,12 @@ def plot_horizon_nse(all_preds, all_labels,
         print(f"Saved horizon-NSE to {save_data!r}")
 
     # plot
-    plt.figure(figsize=(5, 3.5))
+    plt.figure(figsize=(8, 3.5))
     plt.plot(hours, nse_per_h, marker="o")
     plt.xlabel("Forecast lead (hour)")
     plt.ylabel("NSE")
     plt.title("NSE vs. lead-time")
-    plt.xticks(hours)                    # 1‥12
+    plt.xticks(hours, rotation=90)
     plt.grid(True, ls="--", lw=0.5)
     plt.tight_layout()
     if save_fig:
@@ -906,18 +1177,30 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--graph_dir", type=str, help="Path to the graph file") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/data/cedar-river-basin/graph-without-catchment-relationship
     parser.add_argument("--checkpoint_dir", type=str, help="Path to save the checkpoint") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/checkpoints_without-catchment-relationship
-    parser.add_argument("--scheduler", type=str, required=True, choices=["slurm", "pbs"])
+    parser.add_argument("--launcher", type=str, required=True, choices=["slurm", "pbs"])
     parser.add_argument("--mode", type=str, required=True, choices=["train", "evaluate"])
     parser.add_argument("--checkpoint", type=str, required=False, help="Path to checkpoint (required for evaluation)")
     parser.add_argument("--catchment_relationship", action="store_true", help="Use catchment relationship in the graph")
+    parser.add_argument("--target_only",      action="store_true", help="Use the carved target‐nodes‐only graph")
+    parser.add_argument("--use_distance",     action="store_true", help="Use distance as edge type")
+    parser.add_argument("--model", choices=["hydronet","gcrnn","stgcn","stgcnwave", "tgcn", "tgcn-hetero", "tgcn-hetero-tt", "rgcn", "dcrnn", "graphwavenet", "hydrotransformer"], default="hydronet", help="Which architecture to run (baseline vs. HydroNet)")
     # new flags for your hyper‑parameters:
     parser.add_argument("--epochs",             type=int,   default=30)
     parser.add_argument("--batch_size",         type=int,   default=8)
+    parser.add_argument(
+        "--tgcn_hidden_size", 
+        type=int, 
+        default=32, 
+        help="hidden size for the TGCN baseline"
+    )
     parser.add_argument("--learning_rate",      type=float, default=0.001)
+    parser.add_argument("--conv_type",          type=str,   default="gat", choices=["gcn", "cheb", "gat"])
     parser.add_argument("--input_steps",        type=int,   default=72)
+    parser.add_argument("--hops",        type=int,   default=2)
     parser.add_argument("--output_steps",       type=int,   default=12)
     parser.add_argument("--control_str",        type=str,   default="TTSS")
     parser.add_argument("--optimizer",          type=str,   default="adamw")
+    parser.add_argument("--scheduler",         type=str,   default="plateau")
     parser.add_argument("--lr_weight_decay",    type=float, default=1e-4)
     parser.add_argument("--lr_scheduler_patience", type=int, default=5)
     parser.add_argument("--lr_scheduler_factor",  type=float, default=0.5)
@@ -932,42 +1215,82 @@ if __name__ == "__main__":
     parser.add_argument("--year_end",           type=int,   default=2018)
     parser.add_argument("--month_start",        type=int,   default=5)
     parser.add_argument("--month_end",          type=int,   default=9)
-    parser.add_argument("--num_heads",          type=int,   default=4)
+    parser.add_argument("--s_heads",          type=int,   default=2)
+    parser.add_argument("--t_heads",          type=int,   default=2)
     parser.add_argument("--basin_name",         type=str,   default="cedar-river-basin")
     args = parser.parse_args()
 
+    # for model rgcn use: lr 0.001 and L1 loss and rmsprop
+    if args.model == "tgcn-hetero" or args.model == "tgcn-heterott":
+        args.learning_rate = 0.01
+        # args.scheduler = "cosine"
+        # args.lr_scheduler_patience = 2
+        # args.criterion = "L1"
+        # args.optimizer = "rmsprop"
+
+
     # build your params dict from args:
     params = {
-      "epochs":            args.epochs,
-      "batch_size":        args.batch_size,
-      "learning_rate":     args.learning_rate,
-      "input_steps":       args.input_steps,
-      "output_steps":      args.output_steps,
-      "control_str":       args.control_str,
-      "optimizer":         args.optimizer,
-      "lr_weight_decay":   args.lr_weight_decay,
-      "lr_scheduler_patience": args.lr_scheduler_patience,
-      "lr_scheduler_factor":  args.lr_scheduler_factor,
-      "rmsprop_step_size": args.rmsprop_step_size,
-      "rmsprop_gamma":     args.rmsprop_gamma,
-      "hidden_channels":   args.hidden_channels,
-      "train_seasons":     args.train_seasons,
-      "val_seasons":       args.val_seasons,
-      "test_seasons":      args.test_seasons,
-      "criterion":         args.criterion,
-      "year_start":        args.year_start,
-      "year_end":          args.year_end,
-      "month_start":       args.month_start,
-      "month_end":         args.month_end,
-      "num_heads":         args.num_heads,
-      "basin_name":        args.basin_name,
+        "model":            args.model,
+        "epochs":            args.epochs,
+        "batch_size":        args.batch_size,
+        "learning_rate":     args.learning_rate,
+        "input_steps":       args.input_steps,
+        "output_steps":      args.output_steps,
+        "control_str":       args.control_str,
+        "optimizer":         args.optimizer,
+        "scheduler":          args.scheduler,
+        "lr_weight_decay":   args.lr_weight_decay,
+        "lr_scheduler_patience": args.lr_scheduler_patience,
+        "lr_scheduler_factor":  args.lr_scheduler_factor,
+        "rmsprop_step_size": args.rmsprop_step_size,
+        "rmsprop_gamma":     args.rmsprop_gamma,
+        "hidden_channels":   args.hidden_channels,
+        "train_seasons":     args.train_seasons,
+        "val_seasons":       args.val_seasons,
+        "test_seasons":      args.test_seasons,
+        "criterion":         args.criterion,
+        "year_start":        args.year_start,
+        "year_end":          args.year_end,
+        "month_start":       args.month_start,
+        "month_end":         args.month_end,
+        "spatial_heads":         args.s_heads,
+        "temporal_heads":        args.t_heads,
+        "basin_name":        args.basin_name,
+        "tgcn_hidden_size":  args.tgcn_hidden_size,
+        "hops":              args.hops,
+        "conv_type": args.conv_type
     }
     
-    rank, world_size, device, local_rank = init_distributed(args.scheduler)
-    if args.catchment_relationship:
-        graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}_catchment_edges.dgl"
+    rank, world_size, device, local_rank = init_distributed(args.launcher)
+    if rank == 0:
+        print("\n##################\nHyperparameters:")
+        for key, value in params.items():
+            print(f"{key}: {value}")  
+        print("##################\n")
+    # if args.catchment_relationship:
+    #     graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}_catchment_edges.dgl"
+    # else:
+    #     graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
+    # decide which sub‐folder and suffix
+    if args.target_only:
+        suffix    = "_catchment_edges_target_only"
+    elif args.catchment_relationship:
+        suffix    = "_catchment_edges"
+    elif args.use_distance:
+        suffix    = "_distance"
+    elif args.catchment_relationship and args.use_distance:
+        suffix    = "_catchment_edges_distance"
     else:
-        graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
+        suffix    = ""
+
+    # build the graph filename
+    basename = (
+        f"{params['basin_name']}_graph_"
+        f"{params['year_start']}_{params['year_end']}_months_"
+        f"{params['month_start']}-{params['month_end']}{suffix}.dgl"
+    )
+    graph_file = os.path.join(args.graph_dir, basename)
 
     # Set random seed for reproducibility
     utils.set_seed(42)
@@ -975,12 +1298,33 @@ if __name__ == "__main__":
     if args.mode == "train":
         # create checkpoint directory if it doesn't exist
         os.makedirs(args.checkpoint_dir, exist_ok=True)
-        checkpoint_path = f"{args.checkpoint_dir}/{params['basin_name']}_stgcnwave_heads{params['num_heads']}_epoch{params['epochs']}_lr{params['learning_rate']}_patience{params['lr_scheduler_patience']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}_y{params['year_start']}_{params['year_end']}_m{params['month_start']}-{params['month_end']}.pt"
+        # start with the common bits
+        filename = f"{params['basin_name']}_{args.model}"
+        # only tack on the heads part for models that have a num_heads parameter
+        if args.model in ("hydronet",):   # add any other head-based models here
+            filename += f"_sheads{params['spatial_heads']}_theads{params['temporal_heads']}"
+        if args.model == "tgcn":
+            filename += f"_sheads{params['spatial_heads']}_theads{params['temporal_heads']}"
+        # now add the rest
+        filename += (
+            f"_epoch{params['epochs']}"
+            f"_lr{params['learning_rate']}"
+            f"_patience{params['lr_scheduler_patience']}"
+            f"_input{params['input_steps']}"
+            f"_output{params['output_steps']}"
+            f"_batch{params['batch_size']}"
+            f"_control{params['control_str']}"
+            f"_y{params['year_start']}_{params['year_end']}"
+            f"_m{params['month_start']}-{params['month_end']}.pt"
+        )
+
+        checkpoint_path = os.path.join(args.checkpoint_dir, filename)
+        # checkpoint_path = f"{args.checkpoint_dir}/{params['basin_name']}_{args.model}_heads{params['num_heads']}_epoch{params['epochs']}_lr{params['learning_rate']}_patience{params['lr_scheduler_patience']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}_y{params['year_start']}_{params['year_end']}_m{params['month_start']}-{params['month_end']}.pt"
         print(f"Training model")
         total_time, total_time_minutes, best_val_loss = train_stgcn(graph_file, checkpoint_path, args, params, device=device, rank=rank, world_size=world_size, local_rank=local_rank)
         print(f"Evaluating model at {checkpoint_path}")
         if rank == 0:
-            best_loss, best_nse = evaluate_best_model(graph_file, checkpoint_path, params, device)
+            best_loss, best_nse = evaluate_best_model(graph_file, checkpoint_path, params, device, args)
             print(f"\n========== Training Summary ==========")
             print(f"Total Training Time: {total_time:.2f} seconds ({total_time_minutes:.2f} minutes)")
             print(f"Final Validation Loss: {best_val_loss:.4f}")
@@ -991,7 +1335,7 @@ if __name__ == "__main__":
     elif args.mode == "evaluate":
         print(f"Evaluating model at {args.checkpoint}")
         if rank == 0:
-            best_loss, best_nse = evaluate_best_model(graph_file, args.checkpoint, params, device)
+            best_loss, best_nse = evaluate_best_model(graph_file, args.checkpoint, params, device, args)
             print(f"\n========== Evaluation Summary ==========")
             print(f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
             print("======================================\n")
@@ -1000,7 +1344,30 @@ if __name__ == "__main__":
     
 
 
-    
+    # if rank == 0:
+                #     flow_attn_z  = model.module.cell.gc_z.mods['flow'].last_attn
+                #     catch_attn_z = model.module.cell.gc_z.mods['catchment'].last_attn
+
+                #     flow_attn_r  = model.module.cell.gc_r.mods['flow'].last_attn
+                #     catch_attn_r = model.module.cell.gc_r.mods['catchment'].last_attn
+
+                #     flow_attn_h  = model.module.cell.gc_h.mods['flow'].last_attn
+                #     catch_attn_h = model.module.cell.gc_h.mods['catchment'].last_attn
+
+                #     per_head_mean = flow_attn_h.mean(0)       # (heads,)
+                #     per_head_std  = flow_attn_h.std (0)
+                #     plt.hist(flow_attn_h[:, 0].detach().cpu().numpy(), bins=50)
+                #     plt.title("flow – head‑0")
+                #     plt.savefig(checkpoint_path.replace(".pt", "_attn_head0.png"))
+
+                #     print("flow ‖  mean", per_head_mean.tolist(),
+                #         "std",  per_head_std.tolist())
+                #     print("catchment ‖  mean", catch_attn_h.mean(0).tolist(),
+                #         "std",  catch_attn_h.std(0).tolist())
+                #     print(f"[DEBUG] mean flow attn_z: {flow_attn_z.mean():.4f}, mean catch attn_z: {catch_attn_z.mean():.4f} | "
+                #           f"mean flow attn_r: {flow_attn_r.mean():.4f}, mean catch attn_r: {catch_attn_r.mean():.4f} | "
+                #           f"mean flow attn_h: {flow_attn_h.mean():.4f}, mean catch attn_h: {catch_attn_h.mean():.4f}")
+                # print(f"Rank {rank}: Predictions Shape: {predictions.shape}")
 
 
     
