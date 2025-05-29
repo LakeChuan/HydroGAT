@@ -1175,7 +1175,7 @@ def extract_and_plot_catchment_attention_heads_from_tensor(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--graph_dir", type=str, help="Path to the graph file") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/data/cedar-river-basin/graph-without-catchment-relationship
+    parser.add_argument("--graph_dir", type=str, help="Path to the graph file") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/ahakimi/HydroGNN/data/cedar-river-basin/graph-with-catchment-relationship_perlmutter/cedar-river-basin_graph_2012_2018_months_5-9_catchment_edges.dgl
     parser.add_argument("--checkpoint_dir", type=str, help="Path to save the checkpoint") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/checkpoints_without-catchment-relationship
     parser.add_argument("--launcher", type=str, required=True, choices=["slurm", "pbs"])
     parser.add_argument("--mode", type=str, required=True, choices=["train", "evaluate"])
