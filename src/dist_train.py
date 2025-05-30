@@ -546,11 +546,11 @@ def initialize_eval_dataloader(graph_file, params, args):
     # Get node features and discharge labels.
     node_features = graph.ndata['features']  # shape: (num_nodes, timesteps)
     discharge_labels = graph.ndata['labels']   # shape: (num_nodes, timesteps)
-    # all the node‐IDs of your targets in graph‐space
+    # all the node-IDs of your targets in graph-space
     target_node_indices = torch.where((graph.ndata['labels'] != -1).any(dim=1))[0]
     # now pull out the IFC IDs for exactly those nodes
     station_ids = graph.ndata['ifc_ID'][target_node_indices].cpu().numpy()
-    # create a mapping from node‐ID to IFC ID
+    # create a mapping from node-ID to IFC ID
     node_to_station = {node_id: station_id for node_id, station_id in zip(target_node_indices.cpu().numpy(), station_ids)}
     # Find valid target nodes.
     valid_target_mask = (discharge_labels != -1).any(dim=1)
@@ -786,7 +786,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             low_skill.append((node_id.item(), sid, nse_i, pbias_i))
 
     # 3) Print per-target table
-    print("\n=== Per‐target metrics (stitched series) ===")
+    print("\n=== Per-target metrics (stitched series) ===")
     print(f"{'Station':>8s} {'Node':>6s} {'NSE':>6s} {'RMSE':>6s} {'MAE':>6s} {'MAPE%':>7s} {'KGE':>6s} {'PBIAS%':>7s}")
     for (node_id, sid, nse_i, rmse_i, mae_i, mape_i, kge_i, pbias_i) in per_target_metrics:
         print(f"{sid:8d} {node_id:6d} "
@@ -998,7 +998,6 @@ def plot_horizon_nse_per_target(all_preds, all_labels, station_labels,
 
     # optionally save data
     if save_data:
-        import pandas as pd
         df = pd.DataFrame(nse.T, index=hours, columns=station_labels)
         df.index.name = "hour"
         df.to_csv(save_data)
@@ -1012,12 +1011,12 @@ def plot_horizon_nse_per_target(all_preds, all_labels, station_labels,
         m = markers[t % len(markers)]
         ls = linestyles[t % len(linestyles)]
         plt.plot(hours, nse[t], marker=m, linestyle=ls, label=label)
-    # force y‐ticks every 0.5 from 0.0 up to 1.0
+    # force y-ticks every 0.5 from 0.0 up to 1.0
     yticks = np.arange(0.0, 1.1, 0.1)
     plt.yticks(yticks)
     plt.xlabel("Forecast lead (hour)")
     plt.ylabel("NSE")
-    plt.title("Per‐target NSE vs. lead-time")
+    plt.title("Per-target NSE vs. lead-time")
     plt.xticks(hours, rotation=90)
     plt.grid(True, ls="--", lw=0.5)
     plt.legend(title="Station ID", bbox_to_anchor=(1.05, 1), loc='upper left')
@@ -1181,7 +1180,7 @@ if __name__ == "__main__":
     parser.add_argument("--mode", type=str, required=True, choices=["train", "evaluate"])
     parser.add_argument("--checkpoint", type=str, required=False, help="Path to checkpoint (required for evaluation)")
     parser.add_argument("--catchment_relationship", action="store_true", help="Use catchment relationship in the graph")
-    parser.add_argument("--target_only",      action="store_true", help="Use the carved target‐nodes‐only graph")
+    parser.add_argument("--target_only",      action="store_true", help="Use the carved target-nodes-only graph")
     parser.add_argument("--use_distance",     action="store_true", help="Use distance as edge type")
     parser.add_argument("--model", choices=["hydronet","gcrnn","stgcn","stgcnwave", "tgcn", "tgcn-hetero", "tgcn-hetero-tt", "rgcn", "dcrnn", "graphwavenet", "hydrotransformer"], default="hydronet", help="Which architecture to run (baseline vs. HydroNet)")
     # new flags for your hyper‑parameters:
@@ -1272,7 +1271,7 @@ if __name__ == "__main__":
     #     graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}_catchment_edges.dgl"
     # else:
     #     graph_file = f"{args.graph_dir}/{params['basin_name']}_graph_{params['year_start']}_{params['year_end']}_months_{params['month_start']}-{params['month_end']}.dgl"
-    # decide which sub‐folder and suffix
+    # decide which sub-folder and suffix
     if args.target_only:
         suffix    = "_catchment_edges_target_only"
     elif args.catchment_relationship:
