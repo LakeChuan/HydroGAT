@@ -896,7 +896,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         print(f"Saved seasonal plot for {year}: {fname}")
         # now add the list of NSEs for this year into seasonal_nses
         seasonal_nses.append(this_season_nses)
-    #TODO Create the per target per year plot that uses 2 bar columns for each target node, showing the NSE for the years 2017 and 2018.
+
     years = [first_year + i for i in range(test_seasons)]  # e.g. [2017, 2018]
     station_ids_ordered = [sid for (_, sid, *_) in per_target_metrics]
     n_targets = len(station_ids_ordered)
@@ -910,38 +910,55 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     width = 0.35
 
     # Plot bars for each year
-    ax.bar(x - width/2, arr[0], width, label=str(years[0]))   # e.g. 2017
-    ax.bar(x + width/2, arr[1], width, label=str(years[1]))   # e.g. 2018
+    bars1 = ax.bar(x - width/2, arr[0], width, label=str(years[0]))   # e.g. 2017
+    bars2 = ax.bar(x + width/2, arr[1], width, label=str(years[1]))   # e.g. 2018
 
     ax.set_xlabel("Station IFC ID", fontsize=12)
     ax.set_ylabel("NSE", fontsize=12)
-    ax.set_title("Per-Station NSE for {} vs {}".format(years[0], years[1]), fontsize=14)
+    ax.set_title(f"Per-Station NSE for {years[0]} vs {years[1]}", fontsize=14)
 
     # Annotate each bar with its NSE (two decimals)
     for i in range(n_targets):
-        ax.text(x[i] - width/2, arr[0][i] + 0.01, f"{arr[0][i]:.2f}",
-                ha='center', va='bottom', fontsize=9)
-        ax.text(x[i] + width/2, arr[1][i] + 0.01, f"{arr[1][i]:.2f}",
-                ha='center', va='bottom', fontsize=9)
+        ax.text(
+            x[i] - width/2,
+            arr[0][i] + 0.02,
+            f"{arr[0][i]:.2f}",
+            ha='center',
+            va='bottom',
+            fontsize=10
+        )
+        ax.text(
+            x[i] + width/2,
+            arr[1][i] + 0.02,
+            f"{arr[1][i]:.2f}",
+            ha='center',
+            va='bottom',
+            fontsize=10
+        )
 
     ax.set_xticks(x)
     ax.set_xticklabels([str(sid) for sid in station_ids_ordered],
                     rotation=45, ha='right')
     ax.set_ylim(0, 1.05)
 
-    # Compact, two-column legend in the upper‐left
+    # Compact, two-column legend just outside the top-left of the axis.
+    # Use title_loc='left' so "Year" appears to the left of the color patches.
     ax.legend(
-        loc="upper left",
-        ncol=2,
-        fontsize=9,
+        handles=[bars1, bars2],
+        labels=[str(years[0]), str(years[1])],
         title="Year",
         title_fontsize=10,
+        title_loc='left',
+        ncol=2,
+        fontsize=9,
+        loc="upper left",
+        bbox_to_anchor=(-0.02, 1.02),
         frameon=True,
         framealpha=0.9,
         edgecolor="black"
     )
 
-    # Remove any extra padding around the axes
+    # Remove extra whitespace around axes
     plt.tight_layout(pad=0)
     outname = checkpoint_path.replace(".pt", "_nse_per_year.png")
     os.makedirs(os.path.dirname(outname), exist_ok=True)
@@ -953,6 +970,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     )
     plt.close(fig)
     print(f"Saved per-station-per-year NSE bar plot → {outname}")
+
     return avg_loss, nse_all
 
 def evaluate(model, graph, loader, target_node_indices, device):
