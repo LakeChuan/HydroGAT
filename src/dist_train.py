@@ -905,7 +905,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     arr = np.array(seasonal_nses)
 
     # Bar plot: two columns per station (one for each year)
-    fig, ax = plt.subplots(figsize=(n_targets * 0.5 + 2, 5))
+    fig, ax = plt.subplots(figsize=(n_targets * 0.6 + 2, 6))
     x = np.arange(n_targets)
     width = 0.35
 
@@ -925,7 +925,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             f"{arr[0][i]:.2f}",
             ha='center',
             va='bottom',
-            fontsize=11
+            rotation=90,
+            fontsize=12
         )
         ax.text(
             x[i] + width/2,
@@ -933,7 +934,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             f"{arr[1][i]:.2f}",
             ha='center',
             va='bottom',
-            fontsize=11
+            rotation=90,
+            fontsize=12
         )
 
     ax.set_xticks(x)
@@ -946,9 +948,9 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         handles=[bars1, bars2],
         labels=[str(years[0]), str(years[1])],
         title="Year",
-        title_fontsize=10,
+        title_fontsize=11,
         ncol=2,
-        fontsize=9,
+        fontsize=10,
         loc="lower left",
         frameon=True,
         framealpha=0.9,
