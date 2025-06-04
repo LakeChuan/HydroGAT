@@ -298,6 +298,7 @@ def compute_season_boundaries_from_filename(graph_file, total_timesteps, args):
         r"(?P<start_year>\d{4})_(?P<end_year>\d{4})_months_"
         r"(?P<start_month>\d+)-(?P<end_month>\d+)"
         r"(?:_catchment_edges(?:_target_only)?)?"
+        r"(?:_coordinates)?"
         r"\.dgl$"
     )
 
@@ -309,7 +310,12 @@ def compute_season_boundaries_from_filename(graph_file, total_timesteps, args):
     end_year = int(end_year)
     num_seasons = end_year - start_year + 1
     season_length = total_timesteps // num_seasons
-
+    
+    print(f"Start year: {start_year}")
+    print(f"End year: {end_year}")
+    print(f"Number of seasons: {num_seasons}")
+    print(f"Season length: {season_length}")
+    
     boundaries = []
     for i in range(num_seasons):
         start = i * season_length
@@ -887,6 +893,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         plt.savefig(fname, dpi=300)
         print(f"Saved seasonal plot for {year}: {fname}")
 
+        # Create the per target per year plot that uses 2 bar columns for each target node, showing the NSE for the years
+        # 2017 and 2018.
     return avg_loss, nse_all
 
 def evaluate(model, graph, loader, target_node_indices, device):
@@ -1173,6 +1181,7 @@ def extract_and_plot_catchment_attention_heads_from_tensor(
 
 
 if __name__ == "__main__":
+    print("Starting the main in dist_train.py")
     parser = argparse.ArgumentParser()
     parser.add_argument("--graph_dir", type=str, help="Path to the graph file") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/ahakimi/HydroGNN/data/cedar-river-basin/graph-with-catchment-relationship_perlmutter/cedar-river-basin_graph_2012_2018_months_5-9_catchment_edges.dgl
     parser.add_argument("--checkpoint_dir", type=str, help="Path to save the checkpoint") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/checkpoints_without-catchment-relationship
@@ -1282,7 +1291,7 @@ if __name__ == "__main__":
         suffix    = "_catchment_edges_distance"
     else:
         suffix    = ""
-
+    suffix += "_coordinates" # to use the new graph with x and y coordinates
     # build the graph filename
     basename = (
         f"{params['basin_name']}_graph_"
