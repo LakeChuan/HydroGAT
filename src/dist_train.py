@@ -913,11 +913,11 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     bars1 = ax.bar(x - width/2, arr[0], width, label=str(years[0]))   # e.g. 2017
     bars2 = ax.bar(x + width/2, arr[1], width, label=str(years[1]))   # e.g. 2018
 
-    ax.set_xlabel("Station IFC ID", fontsize=12)
-    ax.set_ylabel("NSE", fontsize=12)
-    ax.set_title(f"Per-Station NSE for {years[0]} vs {years[1]}", fontsize=14)
+    ax.set_xlabel("Station IFC ID", fontsize=13)
+    ax.set_ylabel("NSE", fontsize=13)
+    ax.set_title(f"Per-Station NSE for {years[0]} vs {years[1]}", fontsize=16)
 
-    # Annotate each bar with its NSE (two decimals)
+    # Annotate each bar with its NSE (two decimals), shifted slightly upward
     for i in range(n_targets):
         ax.text(
             x[i] - width/2,
@@ -925,7 +925,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             f"{arr[0][i]:.2f}",
             ha='center',
             va='bottom',
-            fontsize=10
+            fontsize=11
         )
         ax.text(
             x[i] + width/2,
@@ -933,7 +933,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             f"{arr[1][i]:.2f}",
             ha='center',
             va='bottom',
-            fontsize=10
+            fontsize=11
         )
 
     ax.set_xticks(x)
@@ -941,24 +941,21 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
                     rotation=45, ha='right')
     ax.set_ylim(0, 1.05)
 
-    # Compact, two-column legend just outside the top-left of the axis.
-    # Use title_loc='left' so "Year" appears to the left of the color patches.
+    # Place a compact, 2-column legend
     ax.legend(
         handles=[bars1, bars2],
         labels=[str(years[0]), str(years[1])],
         title="Year",
         title_fontsize=10,
-        title_loc='left',
         ncol=2,
         fontsize=9,
-        loc="upper left",
-        bbox_to_anchor=(-0.02, 1.02),
+        loc="lower left",
         frameon=True,
         framealpha=0.9,
         edgecolor="black"
     )
 
-    # Remove extra whitespace around axes
+    # Trim any extra white margins
     plt.tight_layout(pad=0)
     outname = checkpoint_path.replace(".pt", "_nse_per_year.png")
     os.makedirs(os.path.dirname(outname), exist_ok=True)
