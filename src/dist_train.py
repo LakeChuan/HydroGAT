@@ -855,7 +855,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     test_seasons = params["test_seasons"]
     season_length = T_total // test_seasons
     first_year = params["year_end"] - test_seasons + 1
-
+    seasonal_nses = []
     for season_idx in range(test_seasons):
         start = season_idx * season_length
         end   = T_total if season_idx == test_seasons - 1 else (season_idx+1)*season_length
@@ -863,7 +863,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         year  = first_year + season_idx
         start_dt = pd.to_datetime(f"{year}-{int(params['month_start']):02d}-01")
         times = pd.date_range(start=start_dt, periods=hours, freq="h")
-
+        # collect all station-wise NSEs for THIS season
+        this_season_nses = []
         fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * 4, nrows * 4), squeeze=False, sharex=True)
         axes = axes.flatten()
 
@@ -874,7 +875,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             nse_s  = utils.compute_nse(obs_season, pred_season)
             r2_s  = (np.corrcoef(obs_season, pred_season)[0,1]**2
                      if np.std(obs_season)>0 and np.std(pred_season)>0 else np.nan)
-
+            # append this station's NSE to the "per-year" list
+            this_season_nses.append(nse_s)
             ax = axes[idx]
             ax.plot(times, obs_season, label="Obs", color="blue")
             ax.plot(times, pred_season, label="Pred", linestyle="--", color="green")
@@ -884,17 +886,73 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             ax.legend(fontsize="small")
             ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%m/%d'))
 
-        for ax in axes[n_targets:]:
-            fig.delaxes(ax)
+        for ax_unused in axes[n_targets:]:
+            fig.delaxes(ax_unused)
 
         plt.tight_layout()
         fname = csv_path.replace("_per_target_metrics.csv",
                                  f"_timeseries_test_{year}_stitched.png")
         plt.savefig(fname, dpi=300)
         print(f"Saved seasonal plot for {year}: {fname}")
+        # now add the list of NSEs for this year into seasonal_nses
+        seasonal_nses.append(this_season_nses)
+    #TODO Create the per target per year plot that uses 2 bar columns for each target node, showing the NSE for the years 2017 and 2018.
+    years = [first_year + i for i in range(test_seasons)]  # e.g. [2017, 2018]
+    station_ids_ordered = [sid for (_, sid, *_) in per_target_metrics]
+    n_targets = len(station_ids_ordered)
 
-        # Create the per target per year plot that uses 2 bar columns for each target node, showing the NSE for the years
-        # 2017 and 2018.
+    # Convert to a NumPy array of shape (test_seasons, n_targets)
+    arr = np.array(seasonal_nses)
+
+    # Bar plot: two columns per station (one for each year)
+    fig, ax = plt.subplots(figsize=(n_targets * 0.5 + 2, 5))
+    x = np.arange(n_targets)
+    width = 0.35
+
+    # Plot bars for each year
+    ax.bar(x - width/2, arr[0], width, label=str(years[0]))   # e.g. 2017
+    ax.bar(x + width/2, arr[1], width, label=str(years[1]))   # e.g. 2018
+
+    ax.set_xlabel("Station IFC ID", fontsize=12)
+    ax.set_ylabel("NSE", fontsize=12)
+    ax.set_title("Per-Station NSE for {} vs {}".format(years[0], years[1]), fontsize=14)
+
+    # Annotate each bar with its NSE (two decimals)
+    for i in range(n_targets):
+        ax.text(x[i] - width/2, arr[0][i] + 0.01, f"{arr[0][i]:.2f}",
+                ha='center', va='bottom', fontsize=9)
+        ax.text(x[i] + width/2, arr[1][i] + 0.01, f"{arr[1][i]:.2f}",
+                ha='center', va='bottom', fontsize=9)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels([str(sid) for sid in station_ids_ordered],
+                    rotation=45, ha='right')
+    ax.set_ylim(0, 1.05)
+
+    # Compact, two-column legend in the upper‐left
+    ax.legend(
+        loc="upper left",
+        ncol=2,
+        fontsize=9,
+        title="Year",
+        title_fontsize=10,
+        frameon=True,
+        framealpha=0.9,
+        edgecolor="black"
+    )
+
+    # Remove any extra padding around the axes
+    plt.tight_layout(pad=0)
+    outname = checkpoint_path.replace(".pt", "_nse_per_year.png")
+    os.makedirs(os.path.dirname(outname), exist_ok=True)
+    fig.savefig(
+        outname,
+        dpi=300,
+        bbox_inches="tight",
+        pad_inches=0
+    )
+    plt.close(fig)
+    print(f"Saved per-station-per-year NSE bar plot → {outname}")
     return avg_loss, nse_all
 
 def evaluate(model, graph, loader, target_node_indices, device):
