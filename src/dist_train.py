@@ -939,8 +939,15 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         )
 
     ax.set_xticks(x)
-    ax.set_xticklabels([str(sid) for sid in station_ids_ordered],
-                    rotation=45, ha='right')
+    ax.set_xticklabels(
+        [str(sid) for sid in station_ids_ordered],
+        rotation=45,
+        ha='right',
+        fontsize=12
+    )
+
+    ax.tick_params(axis='y', labelsize=12)
+
     ax.set_ylim(0, 1.05)
 
     # Place a compact, 2-column legend
