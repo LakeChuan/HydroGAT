@@ -298,6 +298,7 @@ def compute_season_boundaries_from_filename(graph_file, total_timesteps, args):
         r"(?P<start_year>\d{4})_(?P<end_year>\d{4})_months_"
         r"(?P<start_month>\d+)-(?P<end_month>\d+)"
         r"(?:_catchment_edges(?:_target_only)?)?"
+        r"(?:_coordinates)?"
         r"\.dgl$"
     )
 
@@ -309,7 +310,12 @@ def compute_season_boundaries_from_filename(graph_file, total_timesteps, args):
     end_year = int(end_year)
     num_seasons = end_year - start_year + 1
     season_length = total_timesteps // num_seasons
-
+    
+    print(f"Start year: {start_year}")
+    print(f"End year: {end_year}")
+    print(f"Number of seasons: {num_seasons}")
+    print(f"Season length: {season_length}")
+    
     boundaries = []
     for i in range(num_seasons):
         start = i * season_length
@@ -849,7 +855,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     test_seasons = params["test_seasons"]
     season_length = T_total // test_seasons
     first_year = params["year_end"] - test_seasons + 1
-
+    seasonal_nses = []
     for season_idx in range(test_seasons):
         start = season_idx * season_length
         end   = T_total if season_idx == test_seasons - 1 else (season_idx+1)*season_length
@@ -857,7 +863,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         year  = first_year + season_idx
         start_dt = pd.to_datetime(f"{year}-{int(params['month_start']):02d}-01")
         times = pd.date_range(start=start_dt, periods=hours, freq="h")
-
+        # collect all station-wise NSEs for THIS season
+        this_season_nses = []
         fig, axes = plt.subplots(nrows, ncols, figsize=(ncols * 4, nrows * 4), squeeze=False, sharex=True)
         axes = axes.flatten()
 
@@ -868,7 +875,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             nse_s  = utils.compute_nse(obs_season, pred_season)
             r2_s  = (np.corrcoef(obs_season, pred_season)[0,1]**2
                      if np.std(obs_season)>0 and np.std(pred_season)>0 else np.nan)
-
+            # append this station's NSE to the "per-year" list
+            this_season_nses.append(nse_s)
             ax = axes[idx]
             ax.plot(times, obs_season, label="Obs", color="blue")
             ax.plot(times, pred_season, label="Pred", linestyle="--", color="green")
@@ -878,14 +886,101 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             ax.legend(fontsize="small")
             ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%m/%d'))
 
-        for ax in axes[n_targets:]:
-            fig.delaxes(ax)
+        for ax_unused in axes[n_targets:]:
+            fig.delaxes(ax_unused)
 
         plt.tight_layout()
         fname = csv_path.replace("_per_target_metrics.csv",
                                  f"_timeseries_test_{year}_stitched.png")
         plt.savefig(fname, dpi=300)
         print(f"Saved seasonal plot for {year}: {fname}")
+        # now add the list of NSEs for this year into seasonal_nses
+        seasonal_nses.append(this_season_nses)
+
+    years = [first_year + i for i in range(test_seasons)]  # e.g. [2017, 2018]
+    station_ids_ordered = [sid for (_, sid, *_) in per_target_metrics]
+    n_targets = len(station_ids_ordered)
+
+    # Convert to a NumPy array of shape (test_seasons, n_targets)
+    arr = np.array(seasonal_nses)  # shape (2, n_targets)
+
+    # Replace any negative values with 0 so they won’t draw below the x-axis
+    vals0 = np.where(arr[0] >= 0, arr[0], 0.0)
+    vals1 = np.where(arr[1] >= 0, arr[1], 0.0)
+
+    fig, ax = plt.subplots(figsize=(n_targets * 0.6 + 2, 9))
+    x = np.arange(n_targets)
+    width = 0.35
+
+    # Plot only the “non-negative” heights
+    bars1 = ax.bar(x - width/2, vals0, width, label=str(years[0]))
+    bars2 = ax.bar(x + width/2, vals1, width, label=str(years[1]))
+
+    ax.set_xlabel("Station IFC ID", fontsize=13)
+    ax.set_ylabel("NSE", fontsize=13)
+    ax.set_title(f"Per-Station NSE for {years[0]} vs {years[1]}", fontsize=16)
+
+    # Annotate each bar only if the original NSE was ≥ 0
+    for i in range(n_targets):
+        if arr[0][i] >= 0:
+            ax.text(
+                x[i] - width/2,
+                vals0[i] + 0.02,
+                f"{arr[0][i]:.2f}",
+                ha='center',
+                va='bottom',
+                rotation=90,
+                fontsize=12
+            )
+        if arr[1][i] >= 0:
+            ax.text(
+                x[i] + width/2,
+                vals1[i] + 0.02,
+                f"{arr[1][i]:.2f}",
+                ha='center',
+                va='bottom',
+                rotation=90,
+                fontsize=12
+            )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(
+        [str(sid) for sid in station_ids_ordered],
+        rotation=45,
+        ha='right',
+        fontsize=12
+    )
+
+    ax.tick_params(axis='y', labelsize=12)
+    ax.set_ylim(0, 1.05)
+
+    # Compact, two-column legend
+    ax.legend(
+        handles=[bars1, bars2],
+        labels=[str(years[0]), str(years[1])],
+        title="Year",
+        title_fontsize=11,
+        ncol=2,
+        fontsize=10,
+        loc="lower left",
+        frameon=True,
+        framealpha=0.9,
+        edgecolor="black"
+    )
+
+    # Trim extra white margins
+    plt.tight_layout(pad=0)
+    outname = checkpoint_path.replace(".pt", "_nse_per_year.png")
+    os.makedirs(os.path.dirname(outname), exist_ok=True)
+    fig.savefig(
+        outname,
+        dpi=500,
+        bbox_inches="tight",
+        pad_inches=0
+    )
+    plt.close(fig)
+    print(f"Saved per-station-per-year NSE bar plot → {outname}")
+
 
     return avg_loss, nse_all
 
@@ -1173,6 +1268,7 @@ def extract_and_plot_catchment_attention_heads_from_tensor(
 
 
 if __name__ == "__main__":
+    print("Starting the main in dist_train.py")
     parser = argparse.ArgumentParser()
     parser.add_argument("--graph_dir", type=str, help="Path to the graph file") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/ahakimi/HydroGNN/data/cedar-river-basin/graph-with-catchment-relationship_perlmutter/cedar-river-basin_graph_2012_2018_months_5-9_catchment_edges.dgl
     parser.add_argument("--checkpoint_dir", type=str, help="Path to save the checkpoint") # eg., /work/LAS/jannesar-lab/hydro/HydrologyGNN/HydroGNN/checkpoints_without-catchment-relationship
@@ -1282,7 +1378,7 @@ if __name__ == "__main__":
         suffix    = "_catchment_edges_distance"
     else:
         suffix    = ""
-
+    suffix += "_coordinates" # to use the new graph with x and y coordinates
     # build the graph filename
     basename = (
         f"{params['basin_name']}_graph_"
