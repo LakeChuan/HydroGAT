@@ -178,6 +178,7 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             target_node_indices = torch.tensor(target_node_indices)
         elif isinstance(target_node_indices, np.ndarray):
             target_node_indices = torch.from_numpy(target_node_indices)
+        print(f"Running Convolutional Type: {params['conv_type']} with hops: {params['hops']}")
         return TGCN_Hetero(
             in_feats=2,
             hidden_size=params["tgcn_hidden_size"],
@@ -187,7 +188,9 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             n_flow_edges=n_flow,
             n_catch_edges=n_catch,
             graph=g,
-            target_nodes=target_node_indices            
+            target_nodes=target_node_indices,
+            conv_type=params["conv_type"],
+            K=params["hops"]              
         ).to(device)
     elif name == "tgcn-hetero-tt":
         n_flow  = g.number_of_edges('flow')
@@ -1193,10 +1196,18 @@ if __name__ == "__main__":
         default=32, 
         help="hidden size for the TGCN baseline"
     )
+    parser.add_argument(
+        "--cluster_attention", action="store_true",
+        help="Run k-means on the per-target temporal-attention vectors"
+    )
+    parser.add_argument(
+        "--n_clusters", type=int, default=3,
+        help="Number of clusters for attention patterns"
+    )
     parser.add_argument("--learning_rate",      type=float, default=0.001)
     parser.add_argument("--conv_type",          type=str,   default="gat", choices=["gcn", "cheb", "gat"])
     parser.add_argument("--input_steps",        type=int,   default=72)
-    parser.add_argument("--hops",        type=int,   default=2)
+    parser.add_argument("--hops",        type=int,   default=1)
     parser.add_argument("--output_steps",       type=int,   default=12)
     parser.add_argument("--control_str",        type=str,   default="TTSS")
     parser.add_argument("--optimizer",          type=str,   default="adamw")
