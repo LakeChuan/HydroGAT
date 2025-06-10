@@ -907,12 +907,21 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     # Replace any negative values with 0 so they won’t draw below the x-axis
     vals0 = np.where(arr[0] >= 0, arr[0], 0.0)
     vals1 = np.where(arr[1] >= 0, arr[1], 0.0)
-
-    fig, ax = plt.subplots(figsize=(n_targets * 0.6 + 2, 9))
+    bottom = 0
+    if args.basin_name == "cedar-river-basin":
+        fig_height = 8.0
+        bottom = 0.4
+    elif args.basin_name == "desmoines-river-basin":
+        fig_height = 9.0
+        bottom = 0.0
+    else:
+        raise ValueError(f"Unknown basin name: {args.basin_name}")
+    
+    fig, ax = plt.subplots(figsize=(n_targets * 0.6 + 2, fig_height))
     x = np.arange(n_targets)
     width = 0.35
-
-    # Plot only the “non-negative” heights
+    
+    # Plot only the non-negative heights
     bars1 = ax.bar(x - width/2, vals0, width, label=str(years[0]))
     bars2 = ax.bar(x + width/2, vals1, width, label=str(years[1]))
 
@@ -920,39 +929,41 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     ax.set_ylabel("NSE", fontsize=13)
     ax.set_title(f"Per-Station NSE for {years[0]} vs {years[1]}", fontsize=16)
 
-    # Annotate each bar only if the original NSE was ≥ 0
+    # Annotate each bar only if the original NSE was >= 0
+    offset = 0.02
     for i in range(n_targets):
-        if arr[0][i] >= 0:
+        # year0
+        n = arr[0][i]
+        if n >= 0:
+            y_pos = vals0[i] + offset if n >= bottom else bottom + offset
             ax.text(
                 x[i] - width/2,
-                vals0[i] + 0.02,
-                f"{arr[0][i]:.2f}",
+                y_pos,
+                f"{n:.2f}",
                 ha='center',
                 va='bottom',
                 rotation=90,
-                fontsize=12
+                fontsize=12,
+                clip_on=False
             )
-        if arr[1][i] >= 0:
+        # year1
+        n = arr[1][i]
+        if n >= 0:
+            y_pos = vals1[i] + offset if n >= bottom else bottom + offset
             ax.text(
                 x[i] + width/2,
-                vals1[i] + 0.02,
-                f"{arr[1][i]:.2f}",
+                y_pos,
+                f"{n:.2f}",
                 ha='center',
                 va='bottom',
                 rotation=90,
-                fontsize=12
+                fontsize=12,
+                clip_on=False
             )
 
-    ax.set_xticks(x)
-    ax.set_xticklabels(
-        [str(sid) for sid in station_ids_ordered],
-        rotation=45,
-        ha='right',
-        fontsize=12
-    )
-
+    ax.set_ylim(bottom, 1.05)
     ax.tick_params(axis='y', labelsize=12)
-    ax.set_ylim(0, 1.05)
+    # ax.set_ylim(0.4, 1.05)
 
     # Compact, two-column legend
     ax.legend(
@@ -980,7 +991,6 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     )
     plt.close(fig)
     print(f"Saved per-station-per-year NSE bar plot → {outname}")
-
 
     return avg_loss, nse_all
 
