@@ -151,7 +151,7 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
 
         return past_inputs, future_precip, labels  # Shapes: (input_steps, num_nodes, 2), (output_steps, num_nodes, 1), (output_steps, num_target_nodes)
 
-def build_model(name, params, device, g, use_distance=False, target_node_indices=None):
+def build_model(name, params, device, g, use_distance=False, target_node_indices=None, args=None):
     if name == "hydronet":
         return HydroNet(
             c=params["hidden_channels"],
@@ -190,7 +190,8 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             graph=g,
             target_nodes=target_node_indices,
             conv_type=params["conv_type"],
-            K=params["hops"]              
+            K=params["hops"],
+            args=args            
         ).to(device)
     elif name == "tgcn-hetero-tt":
         n_flow  = g.number_of_edges('flow')
@@ -437,7 +438,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     if rank == 0:
         print(f"Initializing model on device {device}...")
 
-    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices)
+    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices, args)
 
     model = DDP(model, device_ids=[local_rank] if torch.cuda.is_available() else None, find_unused_parameters=True)
 
@@ -613,7 +614,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     # Modify initialize_dataloader to return discharge_min and discharge_max.
     test_loader, graph, target_node_indices, discharge_min, discharge_max, node_to_station = initialize_eval_dataloader(graph_file, params, args)
     
-    model = build_model(params["model"], params, device, graph, args.use_distance)
+    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices, args)
 
     # 2) Load checkpoint
     print(f"Rank 0: Loading best model from {checkpoint_path}...")
@@ -852,6 +853,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     test_seasons = params["test_seasons"]
     season_length = T_total // test_seasons
     first_year = params["year_end"] - test_seasons + 1
+    seasonal_records = []
 
     for season_idx in range(test_seasons):
         start = season_idx * season_length
@@ -881,6 +883,12 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             ax.legend(fontsize="small")
             ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%m/%d'))
 
+            seasonal_records.append({
+                "station_id": sid,
+                "year":       year,
+                "seasonal_nse": nse_s
+            })
+
         for ax in axes[n_targets:]:
             fig.delaxes(ax)
 
@@ -890,6 +898,10 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         plt.savefig(fname, dpi=300)
         print(f"Saved seasonal plot for {year}: {fname}")
 
+    base, _ = os.path.splitext(checkpoint_path)
+    seasonal_csv = base + "_seasonal_nse.csv"
+    pd.DataFrame(seasonal_records).to_csv(seasonal_csv, index=False)
+    print(f"Saved seasonal NSE per station to {seasonal_csv!r}")
     return avg_loss, nse_all
 
 def evaluate(model, graph, loader, target_node_indices, device):
@@ -1204,6 +1216,12 @@ if __name__ == "__main__":
         "--n_clusters", type=int, default=3,
         help="Number of clusters for attention patterns"
     )
+    parser.add_argument(
+        "--sensitivity_analysis", action="store_true",
+        help="Run k-means on the per-target temporal-attention vectors"
+    )
+    # add noise_std
+    parser.add_argument("--noise_std",          type=float, default=0.1, help="Standard deviation of Gaussian noise to add to inputs")
     parser.add_argument("--learning_rate",      type=float, default=0.001)
     parser.add_argument("--conv_type",          type=str,   default="gat", choices=["gcn", "cheb", "gat"])
     parser.add_argument("--input_steps",        type=int,   default=72)
