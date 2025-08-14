@@ -151,7 +151,7 @@ class SlidingWindowDataset(torch.utils.data.Dataset):
 
         return past_inputs, future_precip, labels  # Shapes: (input_steps, num_nodes, 2), (output_steps, num_nodes, 1), (output_steps, num_target_nodes)
 
-def build_model(name, params, device, g, use_distance=False, target_node_indices=None):
+def build_model(name, params, device, g, use_distance=False, target_node_indices=None, args=None):
     if name == "hydronet":
         return HydroNet(
             c=params["hidden_channels"],
@@ -178,6 +178,7 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             target_node_indices = torch.tensor(target_node_indices)
         elif isinstance(target_node_indices, np.ndarray):
             target_node_indices = torch.from_numpy(target_node_indices)
+        print(f"Running Convolutional Type: {params['conv_type']} with hops: {params['hops']}")
         return TGCN_Hetero(
             in_feats=2,
             hidden_size=params["tgcn_hidden_size"],
@@ -187,7 +188,10 @@ def build_model(name, params, device, g, use_distance=False, target_node_indices
             n_flow_edges=n_flow,
             n_catch_edges=n_catch,
             graph=g,
-            target_nodes=target_node_indices            
+            target_nodes=target_node_indices,
+            conv_type=params["conv_type"],
+            K=params["hops"],
+            args=args            
         ).to(device)
     elif name == "tgcn-hetero-tt":
         n_flow  = g.number_of_edges('flow')
@@ -440,7 +444,7 @@ def train_stgcn(graph_file, checkpoint_path, args, params, device, rank, world_s
     if rank == 0:
         print(f"Initializing model on device {device}...")
 
-    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices)
+    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices, args)
 
     model = DDP(model, device_ids=[local_rank] if torch.cuda.is_available() else None, find_unused_parameters=True)
 
@@ -616,7 +620,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     # Modify initialize_dataloader to return discharge_min and discharge_max.
     test_loader, graph, target_node_indices, discharge_min, discharge_max, node_to_station = initialize_eval_dataloader(graph_file, params, args)
     
-    model = build_model(params["model"], params, device, graph, args.use_distance)
+    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices, args)
 
     # 2) Load checkpoint
     print(f"Rank 0: Loading best model from {checkpoint_path}...")
@@ -855,6 +859,8 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     test_seasons = params["test_seasons"]
     season_length = T_total // test_seasons
     first_year = params["year_end"] - test_seasons + 1
+    seasonal_records = []
+
     seasonal_nses = []
     for season_idx in range(test_seasons):
         start = season_idx * season_length
@@ -886,6 +892,12 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
             ax.legend(fontsize="small")
             ax.xaxis.set_major_formatter(plt.matplotlib.dates.DateFormatter('%m/%d'))
 
+            seasonal_records.append({
+                "station_id": sid,
+                "year":       year,
+                "seasonal_nse": nse_s
+            })
+
         for ax_unused in axes[n_targets:]:
             fig.delaxes(ax_unused)
 
@@ -907,12 +919,21 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     # Replace any negative values with 0 so they won’t draw below the x-axis
     vals0 = np.where(arr[0] >= 0, arr[0], 0.0)
     vals1 = np.where(arr[1] >= 0, arr[1], 0.0)
-
-    fig, ax = plt.subplots(figsize=(n_targets * 0.6 + 2, 9))
+    bottom = 0
+    if args.basin_name == "cedar-river-basin":
+        fig_height = 8.0
+        bottom = 0.4
+    elif args.basin_name == "desmoines-river-basin":
+        fig_height = 9.0
+        bottom = 0.0
+    else:
+        raise ValueError(f"Unknown basin name: {args.basin_name}")
+    
+    fig, ax = plt.subplots(figsize=(n_targets * 0.6 + 2, fig_height))
     x = np.arange(n_targets)
     width = 0.35
-
-    # Plot only the “non-negative” heights
+    
+    # Plot only the non-negative heights
     bars1 = ax.bar(x - width/2, vals0, width, label=str(years[0]))
     bars2 = ax.bar(x + width/2, vals1, width, label=str(years[1]))
 
@@ -920,39 +941,41 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     ax.set_ylabel("NSE", fontsize=13)
     ax.set_title(f"Per-Station NSE for {years[0]} vs {years[1]}", fontsize=16)
 
-    # Annotate each bar only if the original NSE was ≥ 0
+    # Annotate each bar only if the original NSE was >= 0
+    offset = 0.02
     for i in range(n_targets):
-        if arr[0][i] >= 0:
+        # year0
+        n = arr[0][i]
+        if n >= 0:
+            y_pos = vals0[i] + offset if n >= bottom else bottom + offset
             ax.text(
                 x[i] - width/2,
-                vals0[i] + 0.02,
-                f"{arr[0][i]:.2f}",
+                y_pos,
+                f"{n:.2f}",
                 ha='center',
                 va='bottom',
                 rotation=90,
-                fontsize=12
+                fontsize=12,
+                clip_on=False
             )
-        if arr[1][i] >= 0:
+        # year1
+        n = arr[1][i]
+        if n >= 0:
+            y_pos = vals1[i] + offset if n >= bottom else bottom + offset
             ax.text(
                 x[i] + width/2,
-                vals1[i] + 0.02,
-                f"{arr[1][i]:.2f}",
+                y_pos,
+                f"{n:.2f}",
                 ha='center',
                 va='bottom',
                 rotation=90,
-                fontsize=12
+                fontsize=12,
+                clip_on=False
             )
 
-    ax.set_xticks(x)
-    ax.set_xticklabels(
-        [str(sid) for sid in station_ids_ordered],
-        rotation=45,
-        ha='right',
-        fontsize=12
-    )
-
+    ax.set_ylim(bottom, 1.05)
     ax.tick_params(axis='y', labelsize=12)
-    ax.set_ylim(0, 1.05)
+    # ax.set_ylim(0.4, 1.05)
 
     # Compact, two-column legend
     ax.legend(
@@ -981,7 +1004,10 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     plt.close(fig)
     print(f"Saved per-station-per-year NSE bar plot → {outname}")
 
-
+    base, _ = os.path.splitext(checkpoint_path)
+    seasonal_csv = base + "_seasonal_nse.csv"
+    pd.DataFrame(seasonal_records).to_csv(seasonal_csv, index=False)
+    print(f"Saved seasonal NSE per station to {seasonal_csv!r}")
     return avg_loss, nse_all
 
 def evaluate(model, graph, loader, target_node_indices, device):
@@ -1288,10 +1314,24 @@ if __name__ == "__main__":
         default=32, 
         help="hidden size for the TGCN baseline"
     )
+    parser.add_argument(
+        "--cluster_attention", action="store_true",
+        help="Run k-means on the per-target temporal-attention vectors"
+    )
+    parser.add_argument(
+        "--n_clusters", type=int, default=3,
+        help="Number of clusters for attention patterns"
+    )
+    parser.add_argument(
+        "--sensitivity_analysis", action="store_true",
+        help="Run k-means on the per-target temporal-attention vectors"
+    )
+    # add noise_std
+    parser.add_argument("--noise_std",          type=float, default=0.1, help="Standard deviation of Gaussian noise to add to inputs")
     parser.add_argument("--learning_rate",      type=float, default=0.001)
     parser.add_argument("--conv_type",          type=str,   default="gat", choices=["gcn", "cheb", "gat"])
     parser.add_argument("--input_steps",        type=int,   default=72)
-    parser.add_argument("--hops",        type=int,   default=2)
+    parser.add_argument("--hops",        type=int,   default=1)
     parser.add_argument("--output_steps",       type=int,   default=12)
     parser.add_argument("--control_str",        type=str,   default="TTSS")
     parser.add_argument("--optimizer",          type=str,   default="adamw")
