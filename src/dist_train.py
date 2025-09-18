@@ -753,6 +753,45 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     pred_cont[:, valid_mask] /= count_arr[valid_mask]
     label_cont[:, valid_mask] /= count_arr[valid_mask]
 
+    # --- Write test csv ---
+    if getattr(args, "write_test_station_csvs", False):
+        # Build continuous hourly datetime index across all test seasons
+        test_seasons = params["test_seasons"]
+        dt_ranges = []
+        cursor = 0
+        base_len = T_total // test_seasons
+        for s in range(test_seasons):
+            start = cursor
+            end   = T_total if s == test_seasons - 1 else start + base_len
+            hours = end - start
+            year  = params["year_end"] - test_seasons + 1 + s
+            start_dt = pd.to_datetime(f"{year}-{int(params['month_start']):02d}-01")
+            dt_ranges.append(pd.date_range(start=start_dt, periods=hours, freq="h"))
+            cursor = end
+
+        dt_index = pd.DatetimeIndex(np.concatenate([r.values for r in dt_ranges]))
+        assert len(dt_index) == T_total
+
+        # Output directory near the checkpoint
+        base_ckpt, _ = os.path.splitext(checkpoint_path)
+        out_dir = base_ckpt + "_station_csvs"
+        os.makedirs(out_dir, exist_ok=True)
+
+        # Only catchment targets (target_node_indices already represent the targets)
+        station_ids_ordered = [int(node_to_station[int(nid)]) for nid in target_node_indices.cpu().numpy()]
+
+        # Write one CSV per station: discharge(pred), obs, date
+        for idx, sid in enumerate(station_ids_ordered):
+            df = pd.DataFrame({
+                "date":      dt_index
+                "discharge": pred_cont[idx, :],   # model prediction (original scale)
+                "obs":       label_cont[idx, :],  # observation (original scale)
+            })[["discharge", "obs", "date"]]
+            out_path = os.path.join(out_dir, f"{sid}.csv")
+            df.to_csv(out_path, index=False)
+
+        print(f"Wrote per-station CSVs ({len(station_ids_ordered)} files) to: {out_dir}")
+
     # --- Overall NSE on stitched series ---
     flat_obs  = label_cont.ravel()
     flat_pred = pred_cont.ravel()
@@ -1326,7 +1365,6 @@ if __name__ == "__main__":
         "--sensitivity_analysis", action="store_true",
         help="Run k-means on the per-target temporal-attention vectors"
     )
-    # add noise_std
     parser.add_argument("--noise_std",          type=float, default=0.1, help="Standard deviation of Gaussian noise to add to inputs")
     parser.add_argument("--learning_rate",      type=float, default=0.001)
     parser.add_argument("--conv_type",          type=str,   default="gat", choices=["gcn", "cheb", "gat"])
@@ -1353,6 +1391,12 @@ if __name__ == "__main__":
     parser.add_argument("--s_heads",          type=int,   default=2)
     parser.add_argument("--t_heads",          type=int,   default=2)
     parser.add_argument("--basin_name",         type=str,   default="cedar-river-basin")
+    parser.add_argument(
+        "--write_test_station_csvs",
+        action="store_true",
+        help="Write per-station CSVs (discharge, obs, date) for the test split using original hourly dates."
+    )
+
     args = parser.parse_args()
 
     # for model rgcn use: lr 0.001 and L1 loss and rmsprop
@@ -1433,13 +1477,16 @@ if __name__ == "__main__":
     if args.mode == "train":
         # create checkpoint directory if it doesn't exist
         os.makedirs(args.checkpoint_dir, exist_ok=True)
+        
         # start with the common bits
         filename = f"{params['basin_name']}_{args.model}"
+        
         # only tack on the heads part for models that have a num_heads parameter
         if args.model in ("hydronet",):   # add any other head-based models here
             filename += f"_sheads{params['spatial_heads']}_theads{params['temporal_heads']}"
         if args.model == "tgcn":
             filename += f"_sheads{params['spatial_heads']}_theads{params['temporal_heads']}"
+        
         # now add the rest
         filename += (
             f"_epoch{params['epochs']}"
@@ -1454,7 +1501,7 @@ if __name__ == "__main__":
         )
 
         checkpoint_path = os.path.join(args.checkpoint_dir, filename)
-        # checkpoint_path = f"{args.checkpoint_dir}/{params['basin_name']}_{args.model}_heads{params['num_heads']}_epoch{params['epochs']}_lr{params['learning_rate']}_patience{params['lr_scheduler_patience']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}_y{params['year_start']}_{params['year_end']}_m{params['month_start']}-{params['month_end']}.pt"
+
         print(f"Training model")
         total_time, total_time_minutes, best_val_loss = train_stgcn(graph_file, checkpoint_path, args, params, device=device, rank=rank, world_size=world_size, local_rank=local_rank)
         print(f"Evaluating model at {checkpoint_path}")
@@ -1475,34 +1522,6 @@ if __name__ == "__main__":
             print(f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
             print("======================================\n")
 
-    
-    
-
-
-    # if rank == 0:
-                #     flow_attn_z  = model.module.cell.gc_z.mods['flow'].last_attn
-                #     catch_attn_z = model.module.cell.gc_z.mods['catchment'].last_attn
-
-                #     flow_attn_r  = model.module.cell.gc_r.mods['flow'].last_attn
-                #     catch_attn_r = model.module.cell.gc_r.mods['catchment'].last_attn
-
-                #     flow_attn_h  = model.module.cell.gc_h.mods['flow'].last_attn
-                #     catch_attn_h = model.module.cell.gc_h.mods['catchment'].last_attn
-
-                #     per_head_mean = flow_attn_h.mean(0)       # (heads,)
-                #     per_head_std  = flow_attn_h.std (0)
-                #     plt.hist(flow_attn_h[:, 0].detach().cpu().numpy(), bins=50)
-                #     plt.title("flow – head‑0")
-                #     plt.savefig(checkpoint_path.replace(".pt", "_attn_head0.png"))
-
-                #     print("flow ‖  mean", per_head_mean.tolist(),
-                #         "std",  per_head_std.tolist())
-                #     print("catchment ‖  mean", catch_attn_h.mean(0).tolist(),
-                #         "std",  catch_attn_h.std(0).tolist())
-                #     print(f"[DEBUG] mean flow attn_z: {flow_attn_z.mean():.4f}, mean catch attn_z: {catch_attn_z.mean():.4f} | "
-                #           f"mean flow attn_r: {flow_attn_r.mean():.4f}, mean catch attn_r: {catch_attn_r.mean():.4f} | "
-                #           f"mean flow attn_h: {flow_attn_h.mean():.4f}, mean catch attn_h: {catch_attn_h.mean():.4f}")
-                # print(f"Rank {rank}: Predictions Shape: {predictions.shape}")
 
 
     
