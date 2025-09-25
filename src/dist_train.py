@@ -982,22 +982,115 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         save_data=checkpoint_path.replace(".pt", "_horizon_per_target_nse.csv"),
     )
 
-    # --- Stitch the sliding-window predictions into a continuous series ---
-    N_samples, n_targets, O = all_preds.shape
-    T_total = N_samples + O - 1
-    pred_cont = np.zeros((n_targets, T_total))
-    label_cont = np.zeros((n_targets, T_total))
-    count_arr = np.zeros(T_total)
-    all_preds_np = all_preds.numpy()
-    all_labels_np = all_labels.numpy()
-    for i in range(N_samples):
-        for j in range(O):
-            pred_cont[:, i + j] += all_preds_np[i, :, j]
-            label_cont[:, i + j] += all_labels_np[i, :, j]
-            count_arr[i + j] += 1
+    # # --- Stitch the sliding-window predictions into a continuous series ---
+    I = int(params["input_steps"])
+    O = int(params["output_steps"])
+
+    # Get season boundaries from the graph file and actual time length
+    total_timesteps = int(graph.ndata["features"].shape[1])
+    all_bounds = compute_season_boundaries_from_filename(graph_file, total_timesteps, args)
+
+    train_count = int(params["train_seasons"])
+    val_count   = int(params["val_seasons"])
+    test_count  = int(params["test_seasons"])
+    test_bounds = all_bounds[train_count + val_count:]   # [(start,end), ...]
+
+    # For each test season:
+    #   L (raw hours) = end-start
+    #   Nw (windows)  = L - I - O + 1
+    #   label_len     = L - I  (this is how many label hours exist for that season)
+    L_list        = [end - start for (start, end) in test_bounds]
+    Nw_list       = [L - I - O + 1 for L in L_list]
+    label_len_lst = [L - I for L in L_list]   # also equals Nw + O - 1
+    test_seasons = int(params["test_seasons"])  # needed below for plots and labels
+    seasonal_records = []  # for CSV summary later
+    seasonal_nses = []     # to build the per-year bar chart
+
+    # Sanity: the total windows we produced must equal what we collected
+    N_total = int(all_preds.shape[0])
+    assert sum(Nw_list) == N_total, f"Window count mismatch: collected {N_total}, expected {sum(Nw_list)} from season sizes"
+
+    # Allocate stitched arrays to the exact total label length
+    n_targets = int(all_preds.shape[1])
+    T_total   = int(sum(label_len_lst))
+    pred_cont  = np.zeros((n_targets, T_total), dtype=float)
+    label_cont = np.zeros((n_targets, T_total), dtype=float)
+    count_arr  = np.zeros(T_total, dtype=float)
+
+    P = all_preds.cpu().numpy()   # (N_total, n_targets, O)
+    Y = all_labels.cpu().numpy()
+
+    # Stitch each season independently, then concatenate in time
+    sample_cursor = 0
+    time_cursor   = 0
+    for Nw, T_s in zip(Nw_list, label_len_lst):
+        for i in range(Nw):
+            for j in range(O):
+                t = time_cursor + i + j
+                pred_cont[:, t]  += P[sample_cursor + i, :, j]
+                label_cont[:, t] += Y[sample_cursor + i, :, j]
+                count_arr[t] += 1
+        sample_cursor += Nw
+        time_cursor   += T_s
+
     valid_mask = count_arr > 0
-    pred_cont[:, valid_mask] /= count_arr[valid_mask]
+    pred_cont[:, valid_mask]  /= count_arr[valid_mask]
     label_cont[:, valid_mask] /= count_arr[valid_mask]
+
+    TIMEZONE = "UTC"
+
+    # --- Write test csv ---
+    if getattr(args, "write_test_station_csvs", False):
+        input_h = int(params["input_steps"])
+
+        first_test_year = int(params["year_end"]) - test_seasons + 1
+        dt_ranges = []
+        for s, T_s in enumerate(label_len_lst):
+            year = first_test_year + s
+            start_utc = pd.Timestamp(
+                year=year, month=int(params['month_start']), day=1, tz="UTC"
+            ) + pd.Timedelta(hours=input_h)
+
+            range_utc = pd.date_range(start=start_utc, periods=T_s, freq="h", tz="UTC")
+            dt_ranges.append(range_utc)
+
+        dt_index = pd.DatetimeIndex(
+            np.concatenate([r.tz_convert("UTC").to_numpy(dtype="datetime64[ns]") for r in dt_ranges])
+        )
+        assert len(dt_index) == pred_cont.shape[1]
+
+        # (optional) quick sanity prints
+        print("[CSV index] first:", dt_index[0])
+        print("[CSV index] last :", dt_index[-1])
+
+        # Output directory near the checkpoint
+        base_ckpt, _ = os.path.splitext(checkpoint_path)
+        out_dir = base_ckpt + "_station_csvs"
+        os.makedirs(out_dir, exist_ok=True)
+
+        # Only catchment targets (target_node_indices already represent the targets)
+        station_ids_ordered = [int(node_to_station[int(nid)]) for nid in target_node_indices.cpu().numpy()]
+
+        # Write one CSV per station: datetime, discharge (pred), obs
+        for idx, sid in enumerate(station_ids_ordered):
+            df = pd.DataFrame({
+                "datetime" : dt_index,
+                "discharge": pred_cont[idx, :].astype(float),
+                "obs"      : label_cont[idx, :].astype(float)
+            })
+
+            # order: datetime, discharge, obs
+            df = df[["datetime", "discharge", "obs"]]
+
+            # Round numeric columns to 2 decimals; keep datetime exact
+            df[["discharge", "obs"]] = df[["discharge", "obs"]].round(2)
+
+            out_path = os.path.join(out_dir, f"{sid}.csv")
+            
+            # float_format ensures any remaining float formatting is to 2 decimals
+            df.to_csv(out_path, index=False, float_format="%.2f")
+
+        print(f"Wrote per-station CSVs ({len(station_ids_ordered)} files) to: {out_dir}")
 
     # --- Overall NSE on stitched series ---
     flat_obs = label_cont.ravel()
@@ -1130,24 +1223,25 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         csv_path.replace("_per_target_metrics.csv", "_scatter_stitched.png"), dpi=300
     )
 
-    # 6) Seasonal time-series: one panel per station
-    test_seasons = params["test_seasons"]
-    season_length = T_total // test_seasons
-    first_year = params["year_end"] - test_seasons + 1
-    seasonal_records = []
-
-    seasonal_nses = []
+    # -- Seasonal time-series: one panel per station
+    first_year = int(params["year_end"]) - test_seasons + 1
+    cursor = 0
     for season_idx in range(test_seasons):
-        start = season_idx * season_length
-        end = (
-            T_total
-            if season_idx == test_seasons - 1
-            else (season_idx + 1) * season_length
-        )
-        hours = end - start
+        T_s  = label_len_lst[season_idx]   # true label length for this season
         year = first_year + season_idx
-        start_dt = pd.to_datetime(f"{year}-{int(params['month_start']):02d}-01")
-        times = pd.date_range(start=start_dt, periods=hours, freq="h")
+
+        start = cursor
+        end   = cursor + T_s
+        cursor = end
+
+        # x-axis: season calendar shifted by +I hours to align with labels
+        season_start_utc = pd.Timestamp(
+            year=year, month=int(params['month_start']), day=1, tz="UTC"
+        ) + pd.Timedelta(hours=I)
+
+        times = pd.date_range(
+            start=season_start_utc, periods=T_s, freq="h", tz="UTC"
+        ).tz_localize(None)  # optional: make the tick labels naive
         # collect all station-wise NSEs for THIS season
         this_season_nses = []
         fig, axes = plt.subplots(
@@ -1672,42 +1766,38 @@ if __name__ == "__main__":
         action="store_true",
         help="Run k-means on the per-target temporal-attention vectors",
     )
-    # add noise_std
-    parser.add_argument(
-        "--noise_std",
-        type=float,
-        default=0.1,
-        help="Standard deviation of Gaussian noise to add to inputs",
-    )
-    parser.add_argument("--learning_rate", type=float, default=0.001)
-    parser.add_argument(
-        "--conv_type", type=str, default="gat", choices=["gcn", "cheb", "gat"]
-    )
-    parser.add_argument("--input_steps", type=int, default=72)
-    parser.add_argument("--hops", type=int, default=1)
-    parser.add_argument("--output_steps", type=int, default=12)
-    parser.add_argument("--control_str", type=str, default="TTSS")
-    parser.add_argument("--optimizer", type=str, default="adamw")
-    parser.add_argument("--scheduler", type=str, default="plateau")
-    parser.add_argument("--lr_weight_decay", type=float, default=1e-4)
+    parser.add_argument("--noise_std",          type=float, default=0.1, help="Standard deviation of Gaussian noise to add to inputs")
+    parser.add_argument("--learning_rate",      type=float, default=0.001)
+    parser.add_argument("--conv_type",          type=str,   default="gat", choices=["gcn", "cheb", "gat"])
+    parser.add_argument("--input_steps",        type=int,   default=72)
+    parser.add_argument("--hops",        type=int,   default=1)
+    parser.add_argument("--output_steps",       type=int,   default=12)
+    parser.add_argument("--control_str",        type=str,   default="TTSS")
+    parser.add_argument("--optimizer",          type=str,   default="adamw")
+    parser.add_argument("--scheduler",         type=str,   default="plateau")
+    parser.add_argument("--lr_weight_decay",    type=float, default=1e-4)
     parser.add_argument("--lr_scheduler_patience", type=int, default=5)
-    parser.add_argument("--lr_scheduler_factor", type=float, default=0.5)
-    parser.add_argument("--rmsprop_step_size", type=float, default=0.5)
-    parser.add_argument("--rmsprop_gamma", type=float, default=0.7)
+    parser.add_argument("--lr_scheduler_factor",  type=float, default=0.5)
+    parser.add_argument("--rmsprop_step_size",  type=float, default=0.5)
+    parser.add_argument("--rmsprop_gamma",      type=float, default=0.7)
+    parser.add_argument("--hidden_channels",    type=int,   nargs="+", default=[2,16,32,32,16,32])
+    parser.add_argument("--train_seasons",      type=int,   default=4)
+    parser.add_argument("--val_seasons",        type=int,   default=1)
+    parser.add_argument("--test_seasons",       type=int,   default=2)
+    parser.add_argument("--criterion",          type=str,   default="mse")
+    parser.add_argument("--year_start",         type=int,   default=2012)
+    parser.add_argument("--year_end",           type=int,   default=2018)
+    parser.add_argument("--month_start",        type=int,   default=5)
+    parser.add_argument("--month_end",          type=int,   default=9)
+    parser.add_argument("--s_heads",          type=int,   default=2)
+    parser.add_argument("--t_heads",          type=int,   default=2)
+    parser.add_argument("--basin_name",         type=str,   default="cedar-river-basin")
     parser.add_argument(
-        "--hidden_channels", type=int, nargs="+", default=[2, 16, 32, 32, 16, 32]
+        "--write_test_station_csvs",
+        action="store_true",
+        help="Write per-station CSVs (discharge, obs, date) for the test split using original hourly dates."
     )
-    parser.add_argument("--train_seasons", type=int, default=4)
-    parser.add_argument("--val_seasons", type=int, default=1)
-    parser.add_argument("--test_seasons", type=int, default=2)
-    parser.add_argument("--criterion", type=str, default="mse")
-    parser.add_argument("--year_start", type=int, default=2012)
-    parser.add_argument("--year_end", type=int, default=2018)
-    parser.add_argument("--month_start", type=int, default=5)
-    parser.add_argument("--month_end", type=int, default=9)
-    parser.add_argument("--s_heads", type=int, default=2)
-    parser.add_argument("--t_heads", type=int, default=2)
-    parser.add_argument("--basin_name", type=str, default="cedar-river-basin")
+
     args = parser.parse_args()
 
     # for model rgcn use: lr 0.001 and L1 loss and rmsprop
@@ -1787,17 +1877,18 @@ if __name__ == "__main__":
     if args.mode == "train":
         # create checkpoint directory if it doesn't exist
         os.makedirs(args.checkpoint_dir, exist_ok=True)
+        
         # start with the common bits
         filename = f"{params['basin_name']}_{args.model}"
+        
         # only tack on the heads part for models that have a num_heads parameter
         if args.model in ("hydronet",):  # add any other head-based models here
             filename += (
                 f"_sheads{params['spatial_heads']}_theads{params['temporal_heads']}"
             )
         if args.model == "tgcn":
-            filename += (
-                f"_sheads{params['spatial_heads']}_theads{params['temporal_heads']}"
-            )
+            filename += f"_sheads{params['spatial_heads']}_theads{params['temporal_heads']}"
+        
         # now add the rest
         filename += (
             f"_epoch{params['epochs']}"
@@ -1812,7 +1903,7 @@ if __name__ == "__main__":
         )
 
         checkpoint_path = os.path.join(args.checkpoint_dir, filename)
-        # checkpoint_path = f"{args.checkpoint_dir}/{params['basin_name']}_{args.model}_heads{params['num_heads']}_epoch{params['epochs']}_lr{params['learning_rate']}_patience{params['lr_scheduler_patience']}_input{params['input_steps']}_output{params['output_steps']}_batch{params['batch_size']}_control{params['control_str']}_y{params['year_start']}_{params['year_end']}_m{params['month_start']}-{params['month_end']}.pt"
+
         print(f"Training model")
         total_time, total_time_minutes, best_val_loss = train_stgcn(
             graph_file,
@@ -1847,28 +1938,3 @@ if __name__ == "__main__":
             print(f"\n========== Evaluation Summary ==========")
             print(f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
             print("======================================\n")
-
-    # if rank == 0:
-    #     flow_attn_z  = model.module.cell.gc_z.mods['flow'].last_attn
-    #     catch_attn_z = model.module.cell.gc_z.mods['catchment'].last_attn
-
-    #     flow_attn_r  = model.module.cell.gc_r.mods['flow'].last_attn
-    #     catch_attn_r = model.module.cell.gc_r.mods['catchment'].last_attn
-
-    #     flow_attn_h  = model.module.cell.gc_h.mods['flow'].last_attn
-    #     catch_attn_h = model.module.cell.gc_h.mods['catchment'].last_attn
-
-    #     per_head_mean = flow_attn_h.mean(0)       # (heads,)
-    #     per_head_std  = flow_attn_h.std (0)
-    #     plt.hist(flow_attn_h[:, 0].detach().cpu().numpy(), bins=50)
-    #     plt.title("flow – head‑0")
-    #     plt.savefig(checkpoint_path.replace(".pt", "_attn_head0.png"))
-
-    #     print("flow ‖  mean", per_head_mean.tolist(),
-    #         "std",  per_head_std.tolist())
-    #     print("catchment ‖  mean", catch_attn_h.mean(0).tolist(),
-    #         "std",  catch_attn_h.std(0).tolist())
-    #     print(f"[DEBUG] mean flow attn_z: {flow_attn_z.mean():.4f}, mean catch attn_z: {catch_attn_z.mean():.4f} | "
-    #           f"mean flow attn_r: {flow_attn_r.mean():.4f}, mean catch attn_r: {catch_attn_r.mean():.4f} | "
-    #           f"mean flow attn_h: {flow_attn_h.mean():.4f}, mean catch attn_h: {catch_attn_h.mean():.4f}")
-    # print(f"Rank {rank}: Predictions Shape: {predictions.shape}")
