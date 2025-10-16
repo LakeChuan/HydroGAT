@@ -131,7 +131,4 @@ class GraphWaveNet(nn.Module):
         # reshape → (B, T_future, N)
         result = flat.view(B, N, self.T_future).permute(0,2,1)
 
-        # if you want to bound outputs to [0,1], uncomment:
-        # result = torch.sigmoid(result)
-
         return result.to(self.device)
