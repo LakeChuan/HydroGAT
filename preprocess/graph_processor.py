@@ -1644,38 +1644,150 @@ class GraphProcessor:
 
 
 if __name__ == "__main__":
-    # input_data_dir_name = "data_nova"
-    input_data_dir_name = "data"
-    output_data_dir_name = "graph-with-catchment-relationship"
-    use_distance = False
-    # basin_name = "desmoines-river-basin"
-    basin_name = "cedar-river-basin"
-    if basin_name == "cedar-river-basin":
-        target_node_file = f"{input_data_dir_name}/{basin_name}/old_data/Basin_Attribution/CedarRiverBasin_Guage.shp"
-    elif basin_name == "desmoines-river-basin":
-        target_node_file = f"{input_data_dir_name}/{basin_name}/BasinAttribution/DesMoinesRiverBasin_Guage.shp"
+    parser = argparse.ArgumentParser(
+        description="Process precipitation, discharge, and flow direction data to create a graph for HydroGNN."
+    )
+    parser.add_argument(
+        "--basin_name",
+        type=str,
+        required=True,
+        help="Name of the basin (e.g., 'cedar-river-basin', 'desmoines-river-basin')"
+    )
+    parser.add_argument(
+        "--precip_raw_dir",
+        type=str,
+        required=True,
+        help="Directory containing raw precipitation .nc files"
+    )
+    parser.add_argument(
+        "--flow_dir_file",
+        type=str,
+        required=True,
+        help="Flow direction data file path (.nc file)"
+    )
+    parser.add_argument(
+        "--target_node_file",
+        type=str,
+        required=True,
+        help="Target node file path (.shp file)"
+    )
+    parser.add_argument(
+        "--discharge_dir",
+        type=str,
+        required=True,
+        help="Directory containing discharge CSV files"
+    )
+    parser.add_argument(
+        "--discharge_raw_dir",
+        type=str,
+        required=True,
+        help="Directory containing raw discharge .csv files"
+    )
+    parser.add_argument(
+        "--distance_file",
+        type=str,
+        required=True,
+        help="Distance file path (.nc file)"
+    )
+    parser.add_argument(
+        "--dem_file",
+        type=str,
+        required=True,
+        help="DEM (Digital Elevation Model) file path (.nc file)"
+    )
+    parser.add_argument(
+        "--catchment_relationship_file",
+        type=str,
+        required=True,
+        help="Catchment relationship CSV file path"
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        required=True,
+        help="Output directory where the processed graph will be saved"
+    )
+    parser.add_argument(
+        "--months",
+        type=str,
+        default="5,6,7,8,9",
+        help="Comma-separated list of months to process (e.g., '5,6,7,8,9')"
+    )
+    parser.add_argument(
+        "--years",
+        type=str,
+        default="2012,2013,2014,2015,2016,2017,2018",
+        help="Comma-separated list of years to process (e.g., '2012,2013,2014,2015,2016,2017,2018')"
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable debug mode (generates debug plots)"
+    )
+    parser.add_argument(
+        "--clip",
+        action="store_true",
+        help="Clip precipitation data using flow direction mask"
+    )
+    parser.add_argument(
+        "--flip",
+        action="store_true",
+        help="Flip the data (if needed for coordinate system)"
+    )
+    parser.add_argument(
+        "--add_catchment_relationship",
+        action="store_true",
+        help="Add catchment relationship edges to the graph"
+    )
+    parser.add_argument(
+        "--use_distance",
+        action="store_true",
+        help="Use distance information for edge weights"
+    )
+    parser.add_argument(
+        "--connect_to_main_component",
+        action="store_true",
+        help="Connect all nodes to the main component of the graph"
+    )
+    parser.add_argument(
+        "--node_coordinates",
+        action="store_true",
+        default=True,
+        help="Include node coordinates in the graph (default: True)"
+    )
+    parser.add_argument(
+        "--update_output",
+        action="store_true",
+        help="Write output files (if not set, runs in dry-run mode)"
+    )
+
+    args = parser.parse_args()
+
+    # Parse months and years
+    months = [int(m.strip()) for m in args.months.split(",")]
+    years = [int(y.strip()) for y in args.years.split(",")]
+
     processor = GraphProcessor(
-        basin_name=basin_name,
-        precip_raw_dir=f"{input_data_dir_name}/{basin_name}/NCPrecipitation_fixed",
-        flow_dir_file=f"{input_data_dir_name}/{basin_name}/BasinAttribution/flow_dir.nc",
-        target_node_file=target_node_file,
-        discharge_dir=f"{input_data_dir_name}/{basin_name}/Discharge_NA_Fill",
-        discharge_raw_dir=f"{input_data_dir_name}/discharge/data_time_series",
-        distance_file=f"{input_data_dir_name}/{basin_name}/BasinAttribution/distance.nc",
-        dem_file=f"{input_data_dir_name}/{basin_name}/BasinAttribution/dem.nc",
-        catchment_relationship_file=f"{input_data_dir_name}/discharge/catchment_relationship.csv",
-        output_dir=f"{input_data_dir_name}/{basin_name}/{output_data_dir_name}",
-        months=[5, 6, 7, 8, 9],
-        # years=[2016, 2017, 2018],
-        years=[2012, 2013, 2014, 2015, 2016, 2017, 2018],
-        debug=True,
-        clip=False,
-        flip=False,
-        add_catchment_relationship=True,
-        # use_distance=use_distance,
-        connect_to_main_component=False,
-        node_coordinates=True,
-        update_output=False,
+        basin_name=args.basin_name,
+        precip_raw_dir=args.precip_raw_dir,
+        flow_dir_file=args.flow_dir_file,
+        target_node_file=args.target_node_file,
+        discharge_dir=args.discharge_dir,
+        discharge_raw_dir=args.discharge_raw_dir,
+        distance_file=args.distance_file,
+        dem_file=args.dem_file,
+        catchment_relationship_file=args.catchment_relationship_file,
+        output_dir=args.output_dir,
+        months=months,
+        years=years,
+        debug=args.debug,
+        clip=args.clip,
+        flip=args.flip,
+        add_catchment_relationship=args.add_catchment_relationship,
+        use_distance=args.use_distance,
+        connect_to_main_component=args.connect_to_main_component,
+        node_coordinates=args.node_coordinates,
+        update_output=args.update_output,
     )
     processor.process_graph()
 
