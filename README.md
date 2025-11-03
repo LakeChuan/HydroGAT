@@ -18,6 +18,7 @@ If you use HydroGAT, please cite:
   url       = {https://doi.org/10.1145/3748636.3764172},
   note      = {Licensed under CC BY 4.0}
 }
+```
 
 ## Setup
 
@@ -146,15 +147,16 @@ python src/dist_train.py \
     --epochs 100 \
     --batch_size 8 \
     --input_steps 72 \
-    --output_steps 12 \
+    --output_steps 72 \
     --tgcn_hidden_size 32 \
-    --learning_rate 0.001 \
+    --s_heads 2 \
+    --t_heads 2 \
     --catchment_relationship
 ```
 
 ### Distributed Training (Multi-GPU/Multi-Node)
 
-HydroGAT supports distributed training across multiple GPUs and nodes using PyTorch's DistributedDataParallel (DDP). The code supports both SLURM and PBS job schedulers.
+HydroGAT supports distributed training across multiple GPUs and nodes using PyTorch's DistributedDataParallel (DDP). The code supports SLURM job schedulers.
 
 #### SLURM Example
 
@@ -204,7 +206,8 @@ srun --ntasks=${WORLD_SIZE} \
        --input_steps 72 \
        --output_steps 72 \
        --tgcn_hidden_size 32 \
-       --learning_rate 0.001 \
+       --s_heads 2 \
+       --t_heads 2 \
        --catchment_relationship
 ```
 
@@ -212,3 +215,139 @@ Submit with:
 ```bash
 sbatch train.sh
 ```
+
+**Key Distributed Training Parameters:**
+
+- `--launcher`: Must be `slurm` to set up distributed environment correctly
+- `WORLD_SIZE`: Total number of GPUs (nodes × GPUs per node)
+- `MASTER_ADDR` and `MASTER_PORT`: Used for inter-node communication
+
+**Note:** According to the [HydroGAT paper](https://arxiv.org/html/2509.02481v1), when using `--model hydrogat`, the learning rate is automatically set to 0.01 (AdamW optimizer) with weight decay 1e-4 and scheduler patience 5. The default hyperparameters for HydroGAT are: 72 hours input/output windows, 32 hidden features, 2 attention heads per module (spatial and temporal), and batch size 8.
+
+## Evaluation
+
+To evaluate a trained model, you need to provide the checkpoint path and ensure all model parameters match those used during training.
+
+### Single GPU Evaluation
+
+For evaluating on a single GPU:
+
+```bash
+python src/dist_train.py \
+    --launcher slurm \
+    --mode evaluate \
+    --graph_dir "data/cedar-river-basin/graph-with-catchment-relationship" \
+    --checkpoint "checkpoints/cedar-river-basin/cedar-river-basin_hydrogat_epoch100_lr0.001_patience5_input72_output12_batch8_controlTTSS_y2012_2018_m5-9.pt" \
+    --model hydrogat \
+    --basin_name "cedar-river-basin" \
+    --input_steps 72 \
+    --output_steps 72 \
+    --tgcn_hidden_size 32 \
+    --s_heads 2 \
+    --t_heads 2 \
+    --catchment_relationship
+```
+
+**Required Arguments for Evaluation:**
+- `--mode evaluate`: Set mode to evaluation
+- `--checkpoint`: Path to the trained model checkpoint file
+- `--graph_dir`: Directory containing the processed graph file
+- `--basin_name`: Name of the basin (must match training configuration)
+- `--model`: Model name (must match training configuration, e.g., `hydrogat`)
+- `--input_steps`: Number of input timesteps (must match training)
+- `--output_steps`: Number of output timesteps (must match training)
+- `--tgcn_hidden_size`: Hidden size for temporal GCN (must match training)
+- `--s_heads`: Number of spatial attention heads (must match training)
+- `--t_heads`: Number of temporal attention heads (must match training)
+
+**Evaluation Flags:**
+- `--catchment_relationship`: Include if model was trained with catchment relationships
+- `--target_only`: Include if model was trained with target-only nodes
+- `--use_distance`: Include if model was trained with distance information
+
+### Distributed Evaluation (Multi-GPU/Multi-Node)
+
+Evaluation can also be run in distributed mode for faster processing on large test sets.
+
+#### SLURM Example
+
+```bash
+#!/bin/bash
+#SBATCH --nodes=1              # Number of nodes
+#SBATCH --gpus-per-node=4       # GPUs per node
+#SBATCH --constraint=gpu
+#SBATCH --time=00:30:00
+#SBATCH --job-name=hydrogat_eval
+
+# Set environment variables
+NNODES=${SLURM_NNODES:-1}
+NGPUS_PER_NODE=4
+WORLD_SIZE=$((NNODES * NGPUS_PER_NODE))
+
+MASTER_ADDR=$(scontrol show hostname $SLURM_NODELIST | head -n1)
+MASTER_PORT=29501
+
+export MASTER_ADDR=$MASTER_ADDR
+export MASTER_PORT=$MASTER_PORT
+export WORLD_SIZE=$WORLD_SIZE
+
+# Activate your environment
+# source activate your_env  # or conda/micromamba activate
+
+# Run distributed evaluation
+srun --ntasks=${WORLD_SIZE} \
+     --ntasks-per-node=${NGPUS_PER_NODE} \
+     --gres=gpu:${NGPUS_PER_NODE} \
+     --cpu-bind=cores \
+     python src/dist_train.py \
+       --launcher slurm \
+       --mode evaluate \
+       --graph_dir "data/cedar-river-basin/graph-with-catchment-relationship" \
+       --checkpoint "[INSERT CHECKPOINT PATH HERE]" \
+       --model hydrogat \
+       --basin_name "cedar-river-basin" \
+       --input_steps 72 \
+       --output_steps 72 \
+       --tgcn_hidden_size 32 \
+       --s_heads 2 \
+       --t_heads 2 \
+       --catchment_relationship
+```
+
+Submit with:
+```bash
+sbatch eval.sh
+```
+
+## Model Options
+
+The code supports multiple models:
+- `hydrogat`: HydroGAT (proposed model)
+- `stgcnwave`: STGCN-Wave baseline
+- `rgcn`: Recurrent GCN baseline
+- `dcrnn`: DCRNN baseline
+- `graphwavenet`: GraphWaveNet baseline
+- `gcrnn`: GCRNN baseline
+
+Use `--model <model_name>` to select the model.
+
+## Additional Options
+
+For a complete list of training and evaluation options:
+
+```bash
+python src/dist_train.py --help
+```
+
+Key options include:
+- `--input_steps`: Number of input timesteps (default: 72)
+- `--output_steps`: Number of output timesteps to predict (default: 12, but paper uses 72)
+- `--tgcn_hidden_size`: Hidden size for temporal GCN (default: 32)
+- `--s_heads`: Number of spatial attention heads for GAT (default: 2)
+- `--t_heads`: Number of temporal attention heads for Transformer (default: 2)
+- `--learning_rate`: Learning rate (default: 0.001, but automatically set to 0.01 for hydrogat model)
+- `--batch_size`: Batch size (default: 8)
+- `--epochs`: Number of training epochs (default: 30, we use 100)
+- `--catchment_relationship`: Use catchment relationship edges
+- `--target_only`: Only use target nodes
+- `--use_distance`: Use distance information for edges
