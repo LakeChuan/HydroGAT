@@ -167,7 +167,7 @@ Create a SLURM job script (`train.sh`):
 #SBATCH --nodes=1              # Number of nodes
 #SBATCH --gpus-per-node=4       # GPUs per node
 #SBATCH --constraint=gpu
-#SBATCH --time=00:30:00
+#SBATCH --time=08:00:00
 #SBATCH --job-name=hydrogat
 
 # Set environment variables
