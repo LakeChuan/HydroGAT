@@ -1,4 +1,4 @@
-# HydroGNN 
+# HydroGAT 
 Accurate flood forecasting remains a critical challenge for water‐resource management, as it demands simultaneous modeling of local, time-varying runoff drivers (e.g., rainfall-induced peaks, baseflow trends) and complex spatial interactions across a river network. Traditional data-driven approaches, such as convolutional networks and sequence-based models, ignore topological information about the region. Graph Neural Networks (GNNs), in contrast, propagate information exactly along the river network, making them ideal for learning hydrological routing. However, state-of-the-art GNN-based flood prediction models still collapse pixels to coarse catchment polygons because the cost of training explodes with graph size and higher resolution. Furthermore, most existing methods treat spatial and temporal dependencies separately, either applying GNNs solely on spatial graphs or transformers purely on temporal sequences, thus failing to simultaneously capture spatiotemporal interactions critical for accurate flood prediction. To address these limitations, we introduce a heterogenous basin graph to represent every land and river pixel as a node connected by both physical hydrological flow directions as well as inter-catchment relationships. We also propose HydroGAT, a novel spatiotemporal network that adaptively learns both local temporal importance as well as most influential upstream locations. Evaluated in two Midwestern US basins and across five baseline architectures, our model achieves higher NSE (up to 0.97), improved KGE (up to 0.96), and low bias (PBIAS within 
 ± 5%) in hourly discharge prediction, while offering interpretable attention maps that reveal sparse, structured intercatchment influences. To support high-resolution basin-scale training, we develop a distributed data-parallel pipeline that scales efficiently up to 64 NVIDIA A100 GPUs on NERSC Perlmutter supercomputer, demonstrating up to 15$\times$ speedup across nodes.
 
@@ -128,3 +128,87 @@ python preprocess/graph_processor.py \
 - `--connect_to_main_component`: Connect all nodes to main component
 - `--node_coordinates`: Include node coordinates (default: True)
 - `--update_output`: Write output files (if not set, runs in dry-run mode)
+
+## Training
+
+### Single GPU Training
+
+For training on a single GPU:
+
+```bash
+python src/dist_train.py \
+    --launcher slurm \
+    --mode train \
+    --graph_dir "data/cedar-river-basin/graph-with-catchment-relationship" \
+    --checkpoint_dir "checkpoints/cedar-river-basin" \
+    --model hydrogat \
+    --basin_name "cedar-river-basin" \
+    --epochs 100 \
+    --batch_size 8 \
+    --input_steps 72 \
+    --output_steps 12 \
+    --tgcn_hidden_size 32 \
+    --learning_rate 0.001 \
+    --catchment_relationship
+```
+
+### Distributed Training (Multi-GPU/Multi-Node)
+
+HydroGAT supports distributed training across multiple GPUs and nodes using PyTorch's DistributedDataParallel (DDP). The code supports both SLURM and PBS job schedulers.
+
+#### SLURM Example
+
+Create a SLURM job script (`train.sh`):
+
+```bash
+#!/bin/bash
+#SBATCH --nodes=1              # Number of nodes
+#SBATCH --gpus-per-node=4       # GPUs per node
+#SBATCH --constraint=gpu
+#SBATCH --time=00:30:00
+#SBATCH --job-name=hydrogat
+
+# Set environment variables
+NNODES=${SLURM_NNODES:-1}
+NGPUS_PER_NODE=4
+WORLD_SIZE=$((NNODES * NGPUS_PER_NODE))
+
+echo "Nodes=$NNODES  GPUs/node=$NGPUS_PER_NODE  World size=$WORLD_SIZE"
+
+MASTER_ADDR=$(scontrol show hostname $SLURM_NODELIST | head -n1)
+MASTER_PORT=29501
+
+export MASTER_ADDR=$MASTER_ADDR
+export MASTER_PORT=$MASTER_PORT
+export WORLD_SIZE=$WORLD_SIZE
+
+nvidia-smi
+
+# Activate your environment
+# source activate your_env  # or conda/micromamba activate
+
+# Run distributed training
+srun --ntasks=${WORLD_SIZE} \
+     --ntasks-per-node=${NGPUS_PER_NODE} \
+     --gres=gpu:${NGPUS_PER_NODE} \
+     --cpu-bind=cores \
+     python src/dist_train.py \
+       --launcher slurm \
+       --mode train \
+       --graph_dir "data/cedar-river-basin/graph-with-catchment-relationship" \
+       --checkpoint_dir "checkpoints/cedar-river-basin" \
+       --model hydrogat \
+       --basin_name "cedar-river-basin" \
+       --epochs 100 \
+       --batch_size 8 \
+       --input_steps 72 \
+       --output_steps 72 \
+       --tgcn_hidden_size 32 \
+       --learning_rate 0.001 \
+       --catchment_relationship
+```
+
+Submit with:
+```bash
+sbatch train.sh
+```
