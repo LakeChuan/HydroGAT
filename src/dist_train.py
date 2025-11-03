@@ -1,34 +1,42 @@
+from plot_evaluation import plot_horizon_nse, plot_horizon_nse_per_target, plot_scatter_stitched, plot_seasonal_timeseries_grid, barplot_per_year_nse
+from optim import make_criterion, make_optimizer, make_scheduler
+from models.build_model import build_model
+from dataloader import compute_season_boundaries_from_filename, initialize_dataloader, initialize_eval_dataloader
+from dist_utils import init_distributed
+from config import build_arg_parser, args_to_params
+import csv
+import pandas as pd
+from preprocess import utils
 import torch
 import numpy as np
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 import os
+import sys
 import math
 import time
 from torch.cuda.amp import autocast, GradScaler
-import oss.preprocess.utils as utils
-import pandas as pd
-import csv
-from config import build_arg_parser, args_to_params
-from dist_utils import init_distributed
-from dataloader import compute_season_boundaries_from_filename, initialize_dataloader, initialize_eval_dataloader
-from models.build_model import build_model
-from optim import make_criterion, make_optimizer, make_scheduler
-from plot_evaluation import plot_horizon_nse, plot_horizon_nse_per_target, plot_scatter_stitched, plot_seasonal_timeseries_grid, barplot_per_year_nse
+
+# Add parent directory to path so imports work when oss is the repo root
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 
 def train(graph_file, checkpoint_path, args, params, device, rank, world_size, local_rank):
     """Train the model using distributed training."""
     if rank == 0:
         print("Loading graph...")
-    
-    train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max, _, _  = initialize_dataloader(graph_file, params, args) # graph is now standardized
+
+    train_loader, val_loader, test_loader, graph, target_node_indices, train_sampler, discharge_min, discharge_max, _, _ = initialize_dataloader(
+        graph_file, params, args)  # graph is now standardized
 
     if rank == 0:
         print(f"Initializing model on device {device}...")
 
-    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices, args)
+    model = build_model(params["model"], params, device,
+                        graph, args.use_distance, target_node_indices, args)
 
-    model = DDP(model, device_ids=[local_rank] if torch.cuda.is_available() else None, find_unused_parameters=True)
+    model = DDP(model, device_ids=[local_rank] if torch.cuda.is_available(
+    ) else None, find_unused_parameters=True)
 
     optimizer = make_optimizer(params, model)
     scheduler = make_scheduler(params, optimizer, total_train_steps)
@@ -48,9 +56,12 @@ def train(graph_file, checkpoint_path, args, params, device, rank, world_size, l
             torch.cuda.empty_cache()
         model.train()
 
-        for batch_inputs, batch_future_precip, batch_labels in train_loader: 
-            batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True) # (batch_size, n_channels, input_steps, num_nodes)
-            batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device, non_blocking=True) 
+        for batch_inputs, batch_future_precip, batch_labels in train_loader:
+            # (batch_size, n_channels, input_steps, num_nodes)
+            batch_inputs = batch_inputs.permute(
+                0, 3, 1, 2).to(device, non_blocking=True)
+            batch_future_precip = batch_future_precip.permute(
+                0, 3, 1, 2).to(device, non_blocking=True)
             batch_labels = batch_labels.to(device, non_blocking=True)
 
             optimizer.zero_grad()
@@ -58,8 +69,10 @@ def train(graph_file, checkpoint_path, args, params, device, rank, world_size, l
                 if params["model"] == "hydrogat":
                     predictions = model(batch_inputs, batch_future_precip)
                 else:
-                    predictions = model(batch_inputs, batch_future_precip, graph)
-                predictions = predictions[:, :, target_node_indices].permute(0, 2, 1)
+                    predictions = model(
+                        batch_inputs, batch_future_precip, graph)
+                predictions = predictions[:, :,
+                                          target_node_indices].permute(0, 2, 1)
                 if params["criterion"].lower() == "weighted_mse":
                     loss = utils.weighted_mse_loss(predictions, batch_labels)
                 else:
@@ -72,20 +85,23 @@ def train(graph_file, checkpoint_path, args, params, device, rank, world_size, l
 
             if params["scheduler"].lower() == "cosine":
                 scheduler.step()
-        
+
         # Validate model
-        val_loss, val_nse, val_pbias = evaluate(model, graph, val_loader, target_node_indices, device)
+        val_loss, val_nse, val_pbias = evaluate(
+            model, graph, val_loader, target_node_indices, device)
 
         # Save best model
         if rank == 0 and val_loss < best_val_loss:
             best_val_loss = val_loss
             torch.save(model.module.state_dict(), checkpoint_path)
-            print(f"Rank {rank}: New Best Model Saved at Epoch {epoch+1} with Validation Loss: {val_loss:.4f} and NSE: {val_nse:.4f}")
+            print(
+                f"Rank {rank}: New Best Model Saved at Epoch {epoch+1} with Validation Loss: {val_loss:.4f} and NSE: {val_nse:.4f}")
 
         if params["scheduler"].lower() == "plateau":
             scheduler.step(val_loss)
 
-        print(f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}, PBIAS: {val_pbias:.2f}%")
+        print(
+            f"Rank {rank}: Epoch {epoch+1}/{params['epochs']} - Train Loss: {loss.item():.4f}, Validation Loss: {val_loss:.4f}, NSE: {val_nse:.4f}, PBIAS: {val_pbias:.2f}%")
 
     # End timing
     total_time = time.time() - start_time
@@ -93,6 +109,7 @@ def train(graph_file, checkpoint_path, args, params, device, rank, world_size, l
 
     dist.destroy_process_group()
     return total_time, total_time_minutes, best_val_loss
+
 
 def investigate_low_skill_targets(low_skill, label_cont, pred_cont, threshold=0.5):
     """Prints extra info or plots for low-skill targets."""
@@ -106,15 +123,18 @@ def investigate_low_skill_targets(low_skill, label_cont, pred_cont, threshold=0.
         std_pred = np.std(pred)
         print(f"Target {t} [Station ID {station_id}]: Mean(obs)={mean_obs:.2f}, Mean(pred)={mean_pred:.2f}, Std(obs)={std_obs:.2f}, Std(pred)={std_pred:.2f}, NSE={nse:.3f}, PBIAS={pb:.2f}%")
 
+
 def load_best_model(checkpoint_path, params, device, graph, target_node_indices, args):
     """Build model and load a checkpoint (handles DDP 'module.' prefix)."""
-    model = build_model(params["model"], params, device, graph, args.use_distance, target_node_indices, args)
+    model = build_model(params["model"], params, device,
+                        graph, args.use_distance, target_node_indices, args)
     print(f"[Eval] Loading checkpoint: {checkpoint_path}")
     state = torch.load(checkpoint_path, map_location=device)
     state = {k.replace("module.", ""): v for k, v in state.items()}
     model.load_state_dict(state, strict=False)
     model.eval()
     return model
+
 
 @torch.no_grad()
 def generate_preds(model, test_loader, graph, target_node_indices, device, params, discharge_min, discharge_max):
@@ -130,36 +150,43 @@ def generate_preds(model, test_loader, graph, target_node_indices, device, param
     total_loss, total_count = 0.0, 0
 
     for batch_inputs, batch_future_precip, batch_labels in test_loader:
-        batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device, non_blocking=True)
-        batch_future_precip= batch_future_precip.permute(0, 3, 1, 2).to(device, non_blocking=True)
-        batch_labels  = batch_labels.to(device, non_blocking=True)  # (B, O, #targets)
+        batch_inputs = batch_inputs.permute(
+            0, 3, 1, 2).to(device, non_blocking=True)
+        batch_future_precip = batch_future_precip.permute(
+            0, 3, 1, 2).to(device, non_blocking=True)
+        batch_labels = batch_labels.to(
+            device, non_blocking=True)  # (B, O, #targets)
 
         if params["model"] == "hydrogat":
-            preds = model(batch_inputs, batch_future_precip) # (B, O, N_all)
+            preds = model(batch_inputs, batch_future_precip)  # (B, O, N_all)
         else:
-            preds = model(batch_inputs, batch_future_precip, graph) # (B, O, N_all)
+            preds = model(batch_inputs, batch_future_precip,
+                          graph)  # (B, O, N_all)
 
         # keep only targets and reorder -> (B, #targets, O)
         preds = preds[:, :, target_node_indices].permute(0, 2, 1)
 
         # invert normalization to original scale
-        preds_orig = utils.invert_min_max_normalize(preds, discharge_min, discharge_max, log_transform=True)
-        labels_orig = utils.invert_min_max_normalize(batch_labels, discharge_min, discharge_max, log_transform=True)
+        preds_orig = utils.invert_min_max_normalize(
+            preds, discharge_min, discharge_max, log_transform=True)
+        labels_orig = utils.invert_min_max_normalize(
+            batch_labels, discharge_min, discharge_max, log_transform=True)
 
         # loss on original scale
         batch_loss = criterion(preds_orig, labels_orig)
         batch_loss_val = batch_loss.mean().item()
         bs = batch_labels.size(0)
-        total_loss  += batch_loss_val * bs
+        total_loss += batch_loss_val * bs
         total_count += bs
 
         all_preds.append(preds_orig.cpu())
         all_labels.append(labels_orig.cpu())
 
-    all_preds  = torch.cat(all_preds,  dim=0)
+    all_preds = torch.cat(all_preds,  dim=0)
     all_labels = torch.cat(all_labels, dim=0)
     avg_loss = total_loss / total_count if total_count > 0 else 0.0
     return all_preds, all_labels, avg_loss
+
 
 def evalute_metrics_on_unstitched_data(all_preds, all_labels):
     """Return overall metrics on the unstitched arrays (original scale)."""
@@ -174,14 +201,17 @@ def evalute_metrics_on_unstitched_data(all_preds, all_labels):
         "pbias": utils.compute_pbias(y, p),
     }
 
+
 def derive_test_bounds(graph_file, params, args, graph):
     """Get season boundaries and split out the test-seasons bounds."""
     total_timesteps = int(graph.ndata["features"].shape[1])
-    all_bounds = compute_season_boundaries_from_filename(graph_file, total_timesteps, args)
+    all_bounds = compute_season_boundaries_from_filename(
+        graph_file, total_timesteps, args)
     train_count = int(params["train_seasons"])
     val_count = int(params["val_seasons"])
     test_bounds = all_bounds[train_count + val_count:]
     return all_bounds, test_bounds
+
 
 def stitch_windows(all_preds, all_labels, I, O, test_bounds):
     """
@@ -193,26 +223,30 @@ def stitch_windows(all_preds, all_labels, I, O, test_bounds):
       label_len_lst: list of label lengths per test season (for plotting)
     """
     # compute lengths
-    L_list = [end - start for (start, end) in test_bounds]           # raw hours per season
-    Nw_list  = [L - I - O + 1 for L in L_list]                         # num windows per season
-    label_len_lst = [L - I for L in L_list]                                 # hours with labels per season
+    # raw hours per season
+    L_list = [end - start for (start, end) in test_bounds]
+    # num windows per season
+    Nw_list = [L - I - O + 1 for L in L_list]
+    # hours with labels per season
+    label_len_lst = [L - I for L in L_list]
 
     # sanity
     N_total = int(all_preds.shape[0])
-    assert sum(Nw_list) == N_total, f"Window count mismatch: got {N_total}, expected {sum(Nw_list)}"
+    assert sum(
+        Nw_list) == N_total, f"Window count mismatch: got {N_total}, expected {sum(Nw_list)}"
 
     n_targets = int(all_preds.shape[1])
-    T_total   = int(sum(label_len_lst))
+    T_total = int(sum(label_len_lst))
 
-    pred_cont  = np.zeros((n_targets, T_total), dtype=float)
+    pred_cont = np.zeros((n_targets, T_total), dtype=float)
     label_cont = np.zeros((n_targets, T_total), dtype=float)
-    count_arr  = np.zeros(T_total, dtype=float)
+    count_arr = np.zeros(T_total, dtype=float)
 
     P = all_preds.cpu().numpy()   # (N_total, n_targets, O)
     Y = all_labels.cpu().numpy()
 
     sample_cursor = 0
-    time_cursor   = 0
+    time_cursor = 0
     for Nw, T_s in zip(Nw_list, label_len_lst):
         for i in range(Nw):
             for j in range(O):
@@ -221,12 +255,13 @@ def stitch_windows(all_preds, all_labels, I, O, test_bounds):
                 label_cont[:, t] += Y[sample_cursor + i, :, j]
                 count_arr[t] += 1
         sample_cursor += Nw
-        time_cursor   += T_s
+        time_cursor += T_s
 
     valid = count_arr > 0
     pred_cont[:,  valid] /= count_arr[valid]
     label_cont[:, valid] /= count_arr[valid]
     return pred_cont, label_cont, label_len_lst
+
 
 def write_station_csvs(checkpoint_path, pred_cont, label_cont, target_node_indices, node_to_station, params, args, label_len_lst, test_seasons):
     """Write per-station CSVs on original time axis (optional)."""
@@ -237,26 +272,33 @@ def write_station_csvs(checkpoint_path, pred_cont, label_cont, target_node_indic
     dt_ranges = []
     for s, T_s in enumerate(label_len_lst):
         year = first_test_year + s
-        start_utc = pd.Timestamp(year=year, month=int(params['month_start']), day=1, tz="UTC") + pd.Timedelta(hours=input_h)
-        dt_ranges.append(pd.date_range(start=start_utc, periods=T_s, freq="h", tz="UTC"))
-    dt_index = pd.DatetimeIndex(np.concatenate([r.tz_convert("UTC").to_numpy(dtype="datetime64[ns]") for r in dt_ranges]))
+        start_utc = pd.Timestamp(year=year, month=int(
+            params['month_start']), day=1, tz="UTC") + pd.Timedelta(hours=input_h)
+        dt_ranges.append(pd.date_range(
+            start=start_utc, periods=T_s, freq="h", tz="UTC"))
+    dt_index = pd.DatetimeIndex(np.concatenate(
+        [r.tz_convert("UTC").to_numpy(dtype="datetime64[ns]") for r in dt_ranges]))
     assert len(dt_index) == pred_cont.shape[1]
 
     base_ckpt, _ = os.path.splitext(checkpoint_path)
     out_dir = base_ckpt + "_station_csvs"
     os.makedirs(out_dir, exist_ok=True)
 
-    station_ids_ordered = [int(node_to_station[int(nid)]) for nid in target_node_indices.cpu().numpy()]
+    station_ids_ordered = [int(node_to_station[int(nid)])
+                           for nid in target_node_indices.cpu().numpy()]
     for idx, sid in enumerate(station_ids_ordered):
         df = pd.DataFrame({
-            "datetime" : dt_index,
+            "datetime": dt_index,
             "discharge": pred_cont[idx, :].astype(float),
-            "obs" : label_cont[idx, :].astype(float)
+            "obs": label_cont[idx, :].astype(float)
         })[["datetime", "discharge", "obs"]]
         df[["discharge", "obs"]] = df[["discharge", "obs"]].round(2)
-        df.to_csv(os.path.join(out_dir, f"{sid}.csv"), index=False, float_format="%.2f")
+        df.to_csv(os.path.join(
+            out_dir, f"{sid}.csv"), index=False, float_format="%.2f")
 
-    print(f"[Eval] Wrote per-station CSVs ({len(station_ids_ordered)} files) to: {out_dir}")
+    print(
+        f"[Eval] Wrote per-station CSVs ({len(station_ids_ordered)} files) to: {out_dir}")
+
 
 def save_per_target_metrics_csv(checkpoint_path: str, per_target_metrics: list):
     """
@@ -266,10 +308,12 @@ def save_per_target_metrics_csv(checkpoint_path: str, per_target_metrics: list):
     csv_path = base + "_per_target_metrics.csv"
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["node_id","station_id","nse","rmse","mae","mape","kge","pbias_percent"])
+        writer.writerow(["node_id", "station_id", "nse", "rmse",
+                        "mae", "mape", "kge", "pbias_percent"])
         writer.writerows(per_target_metrics)
     print(f"[Eval] Saved per-target metrics to {csv_path}")
     return csv_path
+
 
 def save_seasonal_csv(checkpoint_path: str, seasonal_records: list):
     base, _ = os.path.splitext(checkpoint_path)
@@ -277,14 +321,17 @@ def save_seasonal_csv(checkpoint_path: str, seasonal_records: list):
     pd.DataFrame(seasonal_records).to_csv(seasonal_csv, index=False)
     print(f"[Eval] Saved seasonal NSE per station to {seasonal_csv!r}")
 
+
 def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     """Load the best model and evaluate on the test set (rank 0 only) on the original scale.
        Also plots observed (PBS) vs. predicted discharge for each target node.
     """
     # 1) Initialize data and get discharge scaling parameters.
     # Modify initialize_dataloader to return discharge_min and discharge_max.
-    test_loader, graph, target_node_indices, discharge_min, discharge_max, node_to_station = initialize_eval_dataloader(graph_file, params, args, device, rank=0)
-    model = load_best_model(checkpoint_path, params, device, graph, target_node_indices, args)
+    test_loader, graph, target_node_indices, discharge_min, discharge_max, node_to_station = initialize_eval_dataloader(
+        graph_file, params, args, device, rank=0)
+    model = load_best_model(checkpoint_path, params,
+                            device, graph, target_node_indices, args)
     criterion = make_criterion(params["criterion"])
 
     # generate predictions on test set
@@ -292,7 +339,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         model, test_loader, graph, target_node_indices, device,
         params, discharge_min, discharge_max
     )
-    
+
     # compute overall metrics on unstitched data
     m = evalute_metrics_on_unstitched_data(all_preds, all_labels)
     print(f"[Eval] Test Loss (orig scale): {avg_loss:.4f}")
@@ -303,16 +350,18 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     # plot hourly nse
     plot_horizon_nse(
         all_preds, all_labels,
-        save_fig  = checkpoint_path.replace(".pt", "_horizon_nse.png"),
-        save_data = checkpoint_path.replace(".pt", "_horizon_nse.csv"),
+        save_fig=checkpoint_path.replace(".pt", "_horizon_nse.png"),
+        save_data=checkpoint_path.replace(".pt", "_horizon_nse.csv"),
     )
 
     # plot horizon per target nse
-    station_labels = [ str(node_to_station[int(nid)]) for nid in target_node_indices.cpu().numpy() ]
+    station_labels = [str(node_to_station[int(nid)])
+                      for nid in target_node_indices.cpu().numpy()]
     plot_horizon_nse_per_target(
         all_preds, all_labels, station_labels,
-        save_fig  = checkpoint_path.replace(".pt", "_horizon_per_target_nse.png"),
-        save_data = checkpoint_path.replace(".pt", "_horizon_per_target_nse.csv"),
+        save_fig=checkpoint_path.replace(".pt", "_horizon_per_target_nse.png"),
+        save_data=checkpoint_path.replace(
+            ".pt", "_horizon_per_target_nse.csv"),
     )
 
     # # --- Stitch the sliding-window predictions into a continuous series ---
@@ -322,8 +371,9 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
     # Get season boundaries from the graph file and actual time length
     total_timesteps = int(graph.ndata["features"].shape[1])
     _, test_bounds = derive_test_bounds(graph_file, params, args, graph)
-    pred_cont, label_cont, label_len_lst = stitch_windows(all_preds, all_labels, I, O, test_bounds)
-    
+    pred_cont, label_cont, label_len_lst = stitch_windows(
+        all_preds, all_labels, I, O, test_bounds)
+
     test_seasons = len(test_bounds)
 
     # Write per-station CSVs (optional)
@@ -332,7 +382,7 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
                            params, args, label_len_lst, test_seasons)
 
     # Overall NSE on stitched series ---
-    flat_obs  = label_cont.ravel()
+    flat_obs = label_cont.ravel()
     flat_pred = pred_cont.ravel()
     nse_all = utils.compute_nse(flat_obs, flat_pred)
     rmse_all = utils.compute_nrmse(flat_obs, flat_pred)
@@ -381,15 +431,17 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         print("\nLow-skill stations (NSE < 0.5):")
         for node_id, sid, nse_i, pbias_i in low_skill:
             print(f"  Station {sid}: NSE={nse_i:.3f}, PBIAS={pbias_i:.2f}%, Node ID={node_id}, RMSE={rmse_i:.3f}, MAE={mae_i:.3f}, MAPE%={mape_i:.2f}%, KGE={kge_i:.3f}")
-    
+
     # investigate_low_skill_targets(low_skill, label_cont, pred_cont)
 
     # write per-target metrics to CSV
     csv_path = save_per_target_metrics_csv(checkpoint_path, per_target_metrics)
 
     # create a scatter plot using the stitched data
-    scatter_png = csv_path.replace("_per_target_metrics.csv", "_scatter_stitched.png")
-    plot_scatter_stitched(per_target_metrics, label_cont, pred_cont, scatter_png)
+    scatter_png = csv_path.replace(
+        "_per_target_metrics.csv", "_scatter_stitched.png")
+    plot_scatter_stitched(per_target_metrics, label_cont,
+                          pred_cont, scatter_png)
 
     # Seasonal time-series: one panel per station
     seasonal_nses, seasonal_records = plot_seasonal_timeseries_grid(
@@ -397,10 +449,12 @@ def evaluate_best_model(graph_file, checkpoint_path, params, device, args):
         label_cont, pred_cont, label_len_lst, I, params, test_seasons
     )
 
-    barplot_per_year_nse(checkpoint_path, seasonal_nses, per_target_metrics, test_seasons, args)
+    barplot_per_year_nse(checkpoint_path, seasonal_nses,
+                         per_target_metrics, test_seasons, args)
 
     save_seasonal_csv(checkpoint_path, seasonal_records)
     return avg_loss, nse_all
+
 
 def evaluate(model, graph, loader, target_node_indices, device):
     model.eval()
@@ -409,11 +463,13 @@ def evaluate(model, graph, loader, target_node_indices, device):
     all_targets = []
     with torch.no_grad():
         for batch_inputs, batch_future_precip, batch_labels in loader:
-            all_targets.append(batch_labels.to(device))  # shape [batch, output_steps, #targets]
+            # shape [batch, output_steps, #targets]
+            all_targets.append(batch_labels.to(device))
 
     all_targets = torch.cat(all_targets, dim=0).reshape(-1)
     global_sum = all_targets.sum()
-    global_count = torch.tensor(all_targets.numel(), device=device, dtype=torch.float)
+    global_count = torch.tensor(
+        all_targets.numel(), device=device, dtype=torch.float)
 
     dist.all_reduce(global_sum, op=dist.ReduceOp.SUM)
     dist.all_reduce(global_count, op=dist.ReduceOp.SUM)
@@ -422,13 +478,16 @@ def evaluate(model, graph, loader, target_node_indices, device):
     # ------ SECOND PASS: compute SSE, SST, and also track total MSE ------
     sse = torch.tensor(0.0, device=device)
     sst = torch.tensor(0.0, device=device)
-    sum_diff = torch.tensor(0.0, device=device) # Sum of (observed - predicted) for PBIAS
-    count_agg = torch.tensor(0.0, device=device)  # count how many elements we processed
+    # Sum of (observed - predicted) for PBIAS
+    sum_diff = torch.tensor(0.0, device=device)
+    # count how many elements we processed
+    count_agg = torch.tensor(0.0, device=device)
 
     with torch.no_grad():
         for batch_inputs, batch_future_precip, batch_labels in loader:
             batch_inputs = batch_inputs.permute(0, 3, 1, 2).to(device)
-            batch_future_precip = batch_future_precip.permute(0, 3, 1, 2).to(device)
+            batch_future_precip = batch_future_precip.permute(
+                0, 3, 1, 2).to(device)
             batch_labels = batch_labels.to(device)
 
             # forward pass
@@ -445,7 +504,8 @@ def evaluate(model, graph, loader, target_node_indices, device):
 
             # SSE for MSE
             diff = labels_flat - preds_flat
-            sse_batch = (diff * diff).sum()  # sum of squared errors for this batch
+            # sum of squared errors for this batch
+            sse_batch = (diff * diff).sum()
             sse += sse_batch
 
             # For PBIAS calculation: sum of differences
@@ -458,13 +518,13 @@ def evaluate(model, graph, loader, target_node_indices, device):
             diff_mean = labels_flat - global_mean
             sst_batch = (diff_mean * diff_mean).sum()
             sst += sst_batch
-            
 
     # reduce across ranks
     dist.all_reduce(sse, op=dist.ReduceOp.SUM)
     dist.all_reduce(sst, op=dist.ReduceOp.SUM)
     dist.all_reduce(count_agg, op=dist.ReduceOp.SUM)
-    dist.all_reduce(sum_diff, op=dist.ReduceOp.SUM) # Reduce the sum of differences
+    # Reduce the sum of differences
+    dist.all_reduce(sum_diff, op=dist.ReduceOp.SUM)
 
     # ------ Compute average MSE (val_loss) ------
     if count_agg > 0:
@@ -473,25 +533,29 @@ def evaluate(model, graph, loader, target_node_indices, device):
         val_loss = torch.tensor(float('nan'), device=device)
 
     # ------ Compute global NSE ------
-    nse_global = 1.0 - sse / sst if sst > 0 else torch.tensor(float('nan'), device=device)
+    nse_global = 1.0 - sse / \
+        sst if sst > 0 else torch.tensor(float('nan'), device=device)
 
     # ------ Compute PBIAS ------
-    pbias_global = 100.0 * sum_diff / global_sum if global_sum > 0 else torch.tensor(float('nan'), device=device)
+    pbias_global = 100.0 * sum_diff / \
+        global_sum if global_sum > 0 else torch.tensor(
+            float('nan'), device=device)
 
     return val_loss.item(), nse_global.item(), pbias_global.item()
+
 
 if __name__ == "__main__":
     print("Starting the main in dist_train.py")
     args = build_arg_parser().parse_args()
     params = args_to_params(args)
-    
+
     rank, world_size, device, local_rank = init_distributed(args.launcher)
     if rank == 0:
         print("\n##################\nHyperparameters:")
         for key, value in params.items():
-            print(f"{key}: {value}")  
+            print(f"{key}: {value}")
         print("##################\n")
-    
+
     # decide which sub-folder and suffix
     if args.target_only:
         suffix = "_catchment_edges_target_only"
@@ -503,7 +567,7 @@ if __name__ == "__main__":
         suffix = "_catchment_edges_distance"
     else:
         suffix = ""
-    suffix += "_coordinates" # to use the new graph with x and y coordinates
+    suffix += "_coordinates"  # to use the new graph with x and y coordinates
     # build the graph filename
     basename = (
         f"{params['basin_name']}_graph_"
@@ -514,14 +578,14 @@ if __name__ == "__main__":
 
     # Set random seed for reproducibility
     utils.set_seed(42)
-    
+
     if args.mode == "train":
         # create checkpoint directory if it doesn't exist
         os.makedirs(args.checkpoint_dir, exist_ok=True)
-        
+
         # start with the common bits
         filename = f"{params['basin_name']}_{args.model}"
-        
+
         # now add the rest
         filename += (
             f"_epoch{params['epochs']}"
@@ -538,21 +602,27 @@ if __name__ == "__main__":
         checkpoint_path = os.path.join(args.checkpoint_dir, filename)
 
         print(f"Training model")
-        total_time, total_time_minutes, best_val_loss = train(graph_file, checkpoint_path, args, params, device=device, rank=rank, world_size=world_size, local_rank=local_rank)
+        total_time, total_time_minutes, best_val_loss = train(
+            graph_file, checkpoint_path, args, params, device=device, rank=rank, world_size=world_size, local_rank=local_rank)
         print(f"Evaluating model at {checkpoint_path}")
         if rank == 0:
-            best_loss, best_nse = evaluate_best_model(graph_file, checkpoint_path, params, device, args)
+            best_loss, best_nse = evaluate_best_model(
+                graph_file, checkpoint_path, params, device, args)
             print(f"\n========== Training Summary ==========")
-            print(f"Total Training Time: {total_time:.2f} seconds ({total_time_minutes:.2f} minutes)")
+            print(
+                f"Total Training Time: {total_time:.2f} seconds ({total_time_minutes:.2f} minutes)")
             print(f"Final Validation Loss: {best_val_loss:.4f}")
             print(f"Checkpoint saved at: {checkpoint_path}")
             print(f"\n========== Evaluation Summary ==========")
-            print(f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
+            print(
+                f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
             print("======================================\n")
     elif args.mode == "evaluate":
         print(f"Evaluating model at {args.checkpoint}")
         if rank == 0:
-            best_loss, best_nse = evaluate_best_model(graph_file, args.checkpoint, params, device, args)
+            best_loss, best_nse = evaluate_best_model(
+                graph_file, args.checkpoint, params, device, args)
             print(f"\n========== Evaluation Summary ==========")
-            print(f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
+            print(
+                f"Best Test Loss: {best_loss:.4f}, Best Test NSE: {best_nse:.4f}")
             print("======================================\n")
